@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>uulan latency test</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font: 64px/1.2 ui-monospace, Menlo, monospace; overflow: hidden; }
+  #box { position: absolute; top: 160px; width: 160px; height: 160px; background: linear-gradient(45deg, #e33, #33e); }
+  #t { position: absolute; top: 20px; left: 20px; }
+  #hint { position: absolute; bottom: 16px; left: 20px; font-size: 16px; color: #888; }
+</style></head>
+<body><div id="t"></div><div id="box"></div>
+<div id="hint">Open on the Mac, view it through uulan on Windows, and photograph both screens together:
+the difference between the two clocks is the glass-to-glass latency. The moving box keeps the encoder busy.</div>
+<script>
+const box = document.getElementById('box'), t = document.getElementById('t');
+function f(ts) {
+  box.style.left = (20 + (Math.sin(ts / 300) + 1) * 300) + 'px';
+  t.textContent = (performance.now() | 0) + ' ms';
+  requestAnimationFrame(f);
+}
+requestAnimationFrame(f);
+</script></body></html>

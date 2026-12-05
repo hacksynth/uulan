@@ -1,0 +1,502 @@
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+
+/// ScreenCaptureKit capture that asks WindowServer for scaled 4:2:0 YUV directly,
+/// so scaling and color conversion run on the GPU and the buffer can go straight
+/// to VideoToolbox (zero copy).
+final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+    typealias FrameHandler = (_ buffer: CVPixelBuffer, _ pts: CMTime, _ captureUs: UInt64) -> Void
+    /// Interleaved s16 chunks of at most `P.audioChunkFrames` frames.
+    typealias AudioHandler = (_ pcm: [Int16], _ channels: Int, _ sampleRate: Int, _ captureUs: UInt64) -> Void
+    var onAudio: AudioHandler?
+    private let audioQueue = DispatchQueue(label: "uulan.audio", qos: .userInteractive)
+
+    private var stream: SCStream?
+    private var streamConfig: SCStreamConfiguration?
+    private let queue = DispatchQueue(label: "uulan.capture", qos: .userInteractive)
+    private let configQueue = DispatchQueue(label: "uulan.capture.cfg", qos: .userInitiated)
+    private let onFrame: FrameHandler
+
+    private let lock = NSLock()
+    private var delaySampler = StageSampler(capacity: 512)
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var lastFrameArrivalUs: UInt64 = 0
+    private var lastSubmittedPts: CMTime = .invalid
+    private var displayHz: Int = 60
+    private var activeFps: Int = 60
+    /// When > 0, phase-preserving monotonic accumulator paces frames to avoid 144 Hz -> 72 fps
+    /// cadence collapse (for targetFps strictly between displayHz/2 and displayHz) or as fallback.
+    private var pacingIntervalUs: UInt64 = 0
+    private var nextDueUs: UInt64 = 0
+    private var sessionEpoch: UInt64 = 0
+    private var reemitScheduled = false
+    /// The display being captured, to start again on after the stream stops (a display that
+    /// sleeps or is switched off drops out of ScreenCaptureKit).
+    private var displayID: CGDirectDisplayID = 0
+
+    /// Capture started again after the stream had stopped (the encoder should send a keyframe).
+    var onResumed: (() -> Void)?
+    /// The stream was stopped from the system's screen-sharing menu: don't start it again.
+    var onStoppedByUser: (() -> Void)?
+
+    struct IntervalStats {
+        let frames: Int
+        let delaySumUs: UInt64
+        let delayAvgUs: UInt64
+        let delayP95Us: UInt64
+        let delayMaxUs: UInt64
+    }
+
+    init(onFrame: @escaping FrameHandler) {
+        self.onFrame = onFrame
+    }
+
+    private static func needsFractionalPacing(targetFps: Int, displayHz: Int) -> Bool {
+        displayHz > 0 && targetFps > (displayHz / 2) && targetFps < displayHz
+    }
+
+    static func shareableDisplays() throws -> [SCDisplay] {
+        let sem = DispatchSemaphore(value: 0)
+        var result: [SCDisplay] = []
+        var failure: Error?
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
+            if let content = content { result = content.displays } else { failure = error }
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            throw HostError.capture("SCShareableContent timed out")
+        }
+        if let failure = failure {
+            throw HostError.capture("SCShareableContent failed: \(failure.localizedDescription) " +
+                "(grant Screen Recording permission to the app that launched uulan-host)")
+        }
+        return result
+    }
+
+    func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false) throws {
+        let hz = displayRefreshRate(display.displayID)
+        let clampedFps = max(10, fps)
+        let useFractional = Self.needsFractionalPacing(targetFps: clampedFps, displayHz: hz)
+
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let cfg = SCStreamConfiguration()
+        cfg.width = width
+        cfg.height = height
+        // On e.g. 144 Hz displays, minimumFrameInterval=1/90 or 1/100 falls between 1 and 2 vblanks
+        // and collapses SCK to 72 fps. Capture at native refresh (.zero) and pace fractionally instead.
+        cfg.minimumFrameInterval = useFractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        cfg.colorSpaceName = CGColorSpace.sRGB
+        cfg.showsCursor = showCursor
+        cfg.queueDepth = 6   // keep >= 6 for 144Hz headroom + 1 retained surface for static-screen IDR
+        cfg.capturesAudio = audio
+        if audio {
+            cfg.sampleRate = P.audioRate
+            cfg.channelCount = 2
+            cfg.excludesCurrentProcessAudio = true
+        }
+
+        // Reset frame state BEFORE startCapture so early SCK callbacks cannot race startup cleanup.
+        lock.lock()
+        sessionEpoch &+= 1
+        displayID = display.displayID
+        displayHz = hz
+        activeFps = clampedFps
+        pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
+        nextDueUs = 0
+        lastPixelBuffer = nil
+        lastFrameArrivalUs = 0
+        lastSubmittedPts = .invalid
+        reemitScheduled = false
+        lock.unlock()
+
+        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        if audio {
+            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var startError: Error?
+        s.startCapture { err in
+            startError = err
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            throw HostError.capture("startCapture timed out")
+        }
+        if let e = startError {
+            throw HostError.capture("startCapture failed: \(e.localizedDescription) " +
+                "(grant Screen Recording permission to the app that launched uulan-host)")
+        }
+        lock.lock()
+        stream = s
+        lock.unlock()
+        configQueue.sync {
+            self.streamConfig = cfg
+        }
+        log("capture: display \(display.displayID) (\(hz)Hz) -> \(width)x\(height) @\(clampedFps)fps 420v " +
+            "pacing=\(useFractional ? "fractional" : "sck"), cursor in video=\(showCursor), audio=\(audio)")
+    }
+
+    /// Dynamically updates capture FPS via SCStream.updateConfiguration on a serial queue,
+    /// using phase-preserving fractional pacing when targetFps falls between displayHz/2 and displayHz
+    /// (or as fallback if updateConfiguration fails).
+    func updateFps(_ fps: Int) {
+        let clamped = max(10, fps)
+        configQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let s = self.stream
+            let hz = self.displayHz
+            let useFractional = Self.needsFractionalPacing(targetFps: clamped, displayHz: hz)
+            let desiredPacing: UInt64 = useFractional ? (1_000_000 / UInt64(clamped)) : 0
+            let already = self.activeFps == clamped && self.pacingIntervalUs == desiredPacing
+            self.activeFps = clamped
+            if useFractional {
+                self.pacingIntervalUs = desiredPacing
+                self.nextDueUs = 0
+            }
+            self.lock.unlock()
+            guard let s = s, let cfg = self.streamConfig, !already else { return }
+            let newInterval = useFractional ? CMTime.zero : CMTime(value: 1, timescale: CMTimeScale(clamped))
+            // Stepping between fractional rates (e.g. 90 <-> 100 fps on 144 Hz) keeps SCK at .zero with zero hitch.
+            if useFractional && CMTimeCompare(cfg.minimumFrameInterval, newInterval) == 0 {
+                return
+            }
+            cfg.minimumFrameInterval = newInterval
+            s.updateConfiguration(cfg) { [weak self] err in
+                guard let self = self else { return }
+                self.lock.lock()
+                if self.activeFps == clamped {
+                    if let err = err {
+                        self.pacingIntervalUs = 1_000_000 / UInt64(clamped)
+                        self.nextDueUs = 0
+                        self.lock.unlock()
+                        log("capture: updateConfiguration(@\(clamped)fps) failed (\(err.localizedDescription)), using fractional pacing fallback")
+                        return
+                    } else if !useFractional {
+                        self.pacingIntervalUs = 0
+                        self.nextDueUs = 0
+                    }
+                }
+                self.lock.unlock()
+            }
+        }
+    }
+
+    /// Changes the output size (WindowServer scales on the GPU). Frames of the old size that are
+    /// still in flight are dropped by the encoder's size check.
+    func updateSize(width: Int, height: Int) {
+        configQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let s = self.stream
+            self.lastPixelBuffer = nil   // old size; never re-emit it to the new encoder
+            self.lock.unlock()
+            guard let cfg = self.streamConfig else { return }
+            cfg.width = width
+            cfg.height = height
+            guard let s = s else { return }   // stopped: restarted later with this size
+            s.updateConfiguration(cfg) { err in
+                if let err = err { log("capture: resize to \(width)x\(height) failed: \(err.localizedDescription)") }
+            }
+        }
+    }
+
+    /// Re-emits the most recently captured IOSurface with a fresh monotonic PTS if the screen
+    /// has been idle (>= idleThresholdUs). If a frame arrived < idleThresholdUs ago, schedules
+    /// one coalesced 35 ms delayed recheck so a keyframe request just before screen idle still recovers.
+    func reemitLastFrameIfIdle(idleThresholdUs: UInt64 = 30_000) {
+        lock.lock()
+        guard stream != nil, lastFrameArrivalUs > 0 else {
+            lock.unlock()
+            return
+        }
+        let now = Clock.nowUs()
+        if let pb = lastPixelBuffer, now >= lastFrameArrivalUs, now - lastFrameArrivalUs >= idleThresholdUs {
+            let pts = nextMonotonicPtsLocked()
+            lastFrameArrivalUs = now
+            lock.unlock()
+            queue.async { [weak self] in self?.onFrame(pb, pts, now) }
+            return
+        }
+        if !reemitScheduled {
+            reemitScheduled = true
+            let epoch = sessionEpoch
+            lock.unlock()
+            queue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
+                self?.runDelayedReemit(epoch: epoch, idleThresholdUs: idleThresholdUs)
+            }
+        } else {
+            lock.unlock()
+        }
+    }
+
+    private func runDelayedReemit(epoch: UInt64, idleThresholdUs: UInt64) {
+        lock.lock()
+        reemitScheduled = false
+        guard sessionEpoch == epoch, stream != nil, let pb = lastPixelBuffer, lastFrameArrivalUs > 0 else {
+            lock.unlock()
+            return
+        }
+        let now = Clock.nowUs()
+        guard now >= lastFrameArrivalUs, now - lastFrameArrivalUs >= idleThresholdUs else {
+            lock.unlock()
+            return
+        }
+        let pts = nextMonotonicPtsLocked()
+        lastFrameArrivalUs = now
+        lock.unlock()
+        onFrame(pb, pts, now)
+    }
+
+    private func nextMonotonicPtsLocked() -> CMTime {
+        var pts = CMClockGetTime(CMClockGetHostTimeClock())
+        if lastSubmittedPts.isValid && CMTimeCompare(pts, lastSubmittedPts) <= 0 {
+            pts = CMTimeAdd(lastSubmittedPts, CMTime(value: 1, timescale: 1000))
+        }
+        lastSubmittedPts = pts
+        return pts
+    }
+
+    func stop() {
+        lock.lock()
+        sessionEpoch &+= 1
+        let s = stream
+        stream = nil
+        lastPixelBuffer = nil
+        lastFrameArrivalUs = 0
+        lastSubmittedPts = .invalid
+        pacingIntervalUs = 0
+        nextDueUs = 0
+        reemitScheduled = false
+        lock.unlock()
+        configQueue.sync {
+            self.streamConfig = nil
+        }
+        guard let s = s else { return }
+        let sem = DispatchSemaphore(value: 0)
+        s.stopCapture { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 2)
+    }
+
+    func takeIntervalStats() -> IntervalStats {
+        lock.lock()
+        let s = delaySampler.take()
+        lock.unlock()
+        return IntervalStats(frames: s.count, delaySumUs: s.sumUs, delayAvgUs: s.avgUs, delayP95Us: s.p95Us, delayMaxUs: s.maxUs)
+    }
+
+    // MARK: SCStreamOutput
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard CMSampleBufferIsValid(sb) else { return }
+        if type == .audio { handleAudio(sb); return }
+        guard type == .screen else { return }
+        guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let info = atts.first,
+              let rawStatus = info[.status] as? Int,
+              let status = SCFrameStatus(rawValue: rawStatus),
+              status == .complete,
+              let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+
+        // displayTime can be a future scanout timestamp (~3 ms ahead of arrivalUs); clamp so
+        // capture delay and E2E telemetry never under-report.
+        let arrivalUs = Clock.nowUs()
+        var captureUs = arrivalUs
+        if let dt = info[.displayTime] as? UInt64 { captureUs = min(arrivalUs, Clock.machToUs(dt)) }
+        let delay = arrivalUs > captureUs ? arrivalUs - captureUs : 0
+        var pts = CMSampleBufferGetPresentationTimeStamp(sb)
+
+        lock.lock()
+        if pacingIntervalUs > 0 {
+            // 500 us jitter tolerance prevents 144 Hz vblank drops at 90/100/120 fps where
+            // exact vblank multiples have only 0.5-1.7 us nominal margin.
+            if nextDueUs > 0 && arrivalUs &+ 500 < nextDueUs {
+                lock.unlock()
+                return
+            }
+            if nextDueUs == 0 || arrivalUs > nextDueUs &+ pacingIntervalUs {
+                nextDueUs = arrivalUs &+ pacingIntervalUs
+            } else {
+                nextDueUs &+= pacingIntervalUs
+            }
+        }
+        lastPixelBuffer = pb
+        lastFrameArrivalUs = arrivalUs
+        if lastSubmittedPts.isValid && CMTimeCompare(pts, lastSubmittedPts) <= 0 {
+            pts = CMTimeAdd(lastSubmittedPts, CMTime(value: 1, timescale: 1000))
+        }
+        lastSubmittedPts = pts
+        delaySampler.record(delay)
+        lock.unlock()
+
+        onFrame(pb, pts, captureUs)
+    }
+
+    /// Converts whatever SCK delivers (normally float32 planar stereo) to s16 interleaved
+    /// and hands it out in 5 ms chunks that fit one UDP packet.
+    private func handleAudio(_ sb: CMSampleBuffer) {
+        guard let onAudio = onAudio,
+              let fmt = CMSampleBufferGetFormatDescription(sb),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) else { return }
+        let asbd = asbdPtr.pointee
+        let frames = CMSampleBufferGetNumSamples(sb)
+        let srcCh = Int(asbd.mChannelsPerFrame)
+        guard frames > 0, srcCh > 0 else { return }
+
+        var needed = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb, bufferListSizeNeededOut: &needed, bufferListOut: nil, bufferListSize: 0,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil, flags: 0, blockBufferOut: nil)
+        guard needed > 0 else { return }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: needed, alignment: 16)
+        defer { raw.deallocate() }
+        let ablPtr = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        var block: CMBlockBuffer?
+        let st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sb, bufferListSizeNeededOut: nil, bufferListOut: ablPtr, bufferListSize: needed,
+            blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &block)
+        guard st == noErr else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+
+        let isFloat = asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
+        let outCh = min(2, srcCh)
+        func sample(_ frame: Int, _ ch: Int) -> Int16 {
+            let bufIdx = planar ? ch : 0
+            guard bufIdx < abl.count, let data = abl[bufIdx].mData else { return 0 }
+            let idx = planar ? frame : frame * srcCh + ch
+            if isFloat {
+                let v = data.assumingMemoryBound(to: Float32.self)[idx]
+                return Int16(max(-1, min(1, v)) * 32767)
+            }
+            return data.assumingMemoryBound(to: Int16.self)[idx]
+        }
+
+        var t = UInt64(max(0, CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))) * 1_000_000)
+        let rate = Int(asbd.mSampleRate)
+        var start = 0
+        while start < frames {
+            let n = min(P.audioChunkFrames, frames - start)
+            var pcm = [Int16](repeating: 0, count: n * outCh)
+            for f in 0..<n {
+                for c in 0..<outCh { pcm[f * outCh + c] = sample(start + f, c) }
+            }
+            onAudio(pcm, outCh, rate, t)
+            t += UInt64(n) * 1_000_000 / UInt64(max(rate, 1))
+            start += n
+        }
+    }
+
+    // MARK: SCStreamDelegate
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        let code = (error as NSError).code
+        lock.lock()
+        guard self.stream === stream else {
+            lock.unlock()
+            return
+        }
+        self.stream = nil
+        lastPixelBuffer = nil
+        lastFrameArrivalUs = 0
+        let epoch = sessionEpoch
+        lock.unlock()
+        if code == SCStreamError.Code.userStopped.rawValue {
+            log("capture stopped from the screen-sharing menu (\(error.localizedDescription))")
+            onStoppedByUser?()
+            return
+        }
+        log("capture stopped: \(error.localizedDescription) (\(code)); starting again once the display is back")
+        let since = Clock.nowUs()
+        configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.restart(epoch: epoch, since: since, attempt: 1)
+        }
+    }
+
+    /// On `configQueue`, once a second until the display is back (or the session ends): a new
+    /// stream with the current configuration (size and frame rate may have changed meanwhile).
+    private func restart(epoch: UInt64, since: UInt64, attempt: Int) {
+        lock.lock()
+        let wanted = sessionEpoch == epoch && stream == nil
+        let id = displayID
+        let fps = activeFps
+        lock.unlock()
+        guard wanted, let cfg = streamConfig else { return }
+        func again() {
+            configQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.restart(epoch: epoch, since: since, attempt: attempt + 1)
+            }
+        }
+        guard let displays = try? Self.shareableDisplays(),
+              let display = displays.first(where: { $0.displayID == id }) else {
+            if attempt == 1 || attempt % 60 == 0 { log("capture: waiting for display \(id) to come back") }
+            again()
+            return
+        }
+        let hz = displayRefreshRate(id)
+        let fractional = Self.needsFractionalPacing(targetFps: fps, displayHz: hz)
+        cfg.minimumFrameInterval = fractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
+        let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
+        do {
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if cfg.capturesAudio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }
+        } catch {
+            log("capture: restart failed: \(error.localizedDescription)")
+            again()
+            return
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var startError: Error?
+        s.startCapture { err in
+            startError = err
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut || startError != nil {
+            if attempt == 1 || attempt % 60 == 0 {
+                log("capture: restart failed: \(startError?.localizedDescription ?? "timed out")")
+            }
+            s.stopCapture { _ in }
+            again()
+            return
+        }
+        lock.lock()
+        guard sessionEpoch == epoch, stream == nil else {
+            lock.unlock()
+            s.stopCapture { _ in }
+            return
+        }
+        stream = s
+        displayHz = hz
+        pacingIntervalUs = fractional ? 1_000_000 / UInt64(fps) : 0
+        nextDueUs = 0
+        lastPixelBuffer = nil
+        lastFrameArrivalUs = 0
+        lock.unlock()
+        let secs = Double(Clock.nowUs() &- since) / 1e6
+        log(String(format: "capture: running again after %.1f s (%dx%d @%dfps)", secs, cfg.width, cfg.height, fps))
+        onResumed?()
+    }
+}
+
+/// Native pixel size of a display (backing store, e.g. 3840x2160 for 4K HiDPI).
+func displayPixelSize(_ id: CGDirectDisplayID) -> (Int, Int) {
+    if let mode = CGDisplayCopyDisplayMode(id) {
+        return (mode.pixelWidth, mode.pixelHeight)
+    }
+    return (Int(CGDisplayPixelsWide(id)), Int(CGDisplayPixelsHigh(id)))
+}
+
+/// Nominal refresh rate of a display in Hz (fallback 60 if unreported).
+func displayRefreshRate(_ id: CGDirectDisplayID) -> Int {
+    if let mode = CGDisplayCopyDisplayMode(id), mode.refreshRate > 1.0 {
+        return Int(mode.refreshRate.rounded())
+    }
+    return 60
+}

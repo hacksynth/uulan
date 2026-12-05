@@ -1,0 +1,108 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    name: macOS app + tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+
+      # GPUI compiles its Metal shaders at build time; newer Xcode ships the Metal compiler separately.
+      - name: Metal toolchain
+        run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      # No signing identity on the runner, so the app is ad-hoc signed.
+      - name: Package
+        run: tools/package-mac.sh
+
+      - name: Zip
+        run: ditto -c -k --keepParent dist/uulan.app uulan-macos-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-macos-arm64
+          path: uulan-macos-arm64.zip
+          if-no-files-found: error
+
+  windows:
+    name: Windows exe (cross-built with zig)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - name: Build
+        run: |
+          export PATH="$PWD/tools/cross:$PATH"
+          cargo zigbuild --release --target x86_64-pc-windows-gnu -p uulan
+          cp target/x86_64-pc-windows-gnu/release/uulan.exe uulan-windows-x64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-windows-x64
+          path: uulan-windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches the crate version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' client/Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME but client/Cargo.toml says $version" >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd assets
+          sha256sum uulan-macos-arm64.zip uulan-windows-x64.exe > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
+            --generate-notes uulan-macos-arm64.zip uulan-windows-x64.exe SHA256SUMS

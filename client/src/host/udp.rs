@@ -1,0 +1,604 @@
+//! UDP side of the Windows host: video/audio out, mouse/NACK/ping/telemetry in.
+//! A port of host/Sources/UulanMac/UdpServer.swift; only packets carrying the current
+//! session token *and* coming from the TCP-authenticated peer IP are accepted.
+
+use crate::net::now_us;
+use crate::proto::*;
+use super::adapt::Report;
+use anyhow::{Context, Result};
+use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::rc::Rc;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+const VIDEO_HEADER: usize = 24;
+const HISTORY: usize = 32;
+pub const DEFAULT_PACE_MBPS: u64 = 750;
+
+/// Per-session callbacks for input that arrives over UDP.
+pub struct Handlers {
+    pub mouse_move: Box<dyn Fn(u16, u16) + Send + Sync>,
+    pub mouse_rel: Box<dyn Fn(i16, i16) + Send + Sync>,
+    /// The client's UDP endpoint is known (first UdpHello, or it changed): it needs a keyframe.
+    pub ready: Box<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Default)]
+struct Peer {
+    token: u32,
+    allowed: Option<Ipv4Addr>,
+    addr: Option<SocketAddr>,
+    telemetry: bool,
+    last_mouse_seq: u32,
+    handlers: Option<Arc<Handlers>>,
+}
+
+struct VideoJob {
+    data: Vec<u8>,
+    key: bool,
+    capture_us: u64,
+    frame_id: u32,
+    token: u32,
+}
+
+#[derive(Default)]
+struct Queues {
+    nacks: Vec<(u32, Vec<u16>, u32)>,
+    audio: Vec<(Vec<u8>, u32)>,
+    video: VecDeque<VideoJob>,
+    gen: u64,
+    wake: bool,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub frames: AtomicU64,
+    pub bytes: AtomicU64,
+    pub retransmits: AtomicU64,
+    /// NACKed fragments not resent because they went out less than RTX_DEDUPE_US ago.
+    pub retx_deduped: AtomicU64,
+    pub send_errors: AtomicU64,
+    pub cap_to_tx_sum_us: AtomicU64,
+}
+
+pub struct Udp {
+    sock: UdpSocket,
+    pub port: u16,
+    peer: RwLock<Peer>,
+    q: Mutex<Queues>,
+    cv: Condvar,
+    backlog: AtomicI64,
+    pace_mbps: AtomicU64,
+    audio_seq: AtomicU64,
+    pub stats: Stats,
+    /// Viewer telemetry for the session's rate control: (token, report).
+    telemetry: Mutex<VecDeque<(u32, Report)>>,
+}
+
+/// A NACK for a fragment resent less than this long ago is a duplicate (several NACKs queued in
+/// the viewer's Wi-Fi radio during a stall arrive together): don't send it again.
+const RTX_DEDUPE_US: u64 = 5_000;
+
+impl Udp {
+    pub fn bind(port: u16) -> Result<Arc<Udp>> {
+        let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        let _ = s.set_reuse_address(true);
+        let _ = s.set_send_buffer_size(4 << 20);
+        let _ = s.set_recv_buffer_size(1 << 20);
+        let _ = s.set_tos(0xB8);
+        s.bind(&SocketAddr::from(([0, 0, 0, 0], port)).into())
+            .with_context(|| format!("UDP 端口 {port} 已被占用"))?;
+        let sock: UdpSocket = s.into();
+        Ok(Arc::new(Udp {
+            sock,
+            port,
+            peer: RwLock::new(Peer::default()),
+            q: Mutex::new(Queues::default()),
+            cv: Condvar::new(),
+            backlog: AtomicI64::new(0),
+            pace_mbps: AtomicU64::new(DEFAULT_PACE_MBPS),
+            audio_seq: AtomicU64::new(0),
+            stats: Stats::default(),
+            telemetry: Mutex::new(VecDeque::new()),
+        }))
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::Builder::new().name("host-udp-rx".into()).spawn(move || me.recv_loop()).unwrap();
+        let me = self.clone();
+        std::thread::Builder::new()
+            .name("host-udp-tx".into())
+            .spawn(move || {
+                raise_priority();
+                Sender::new(me).run()
+            })
+            .unwrap();
+    }
+
+    pub fn begin_session(&self, token: u32, ip: Ipv4Addr, telemetry: bool, h: Handlers) {
+        {
+            let mut p = self.peer.write().unwrap();
+            *p = Peer { token, allowed: Some(ip), addr: None, telemetry, last_mouse_seq: 0, handlers: Some(Arc::new(h)) };
+        }
+        self.reset_queues();
+    }
+
+    pub fn end_session(&self, token: u32) {
+        {
+            let mut p = self.peer.write().unwrap();
+            if p.token != token {
+                return;
+            }
+            *p = Peer::default();
+        }
+        self.reset_queues();
+    }
+
+    /// Telemetry reports received for this session since the last call.
+    pub fn take_telemetry(&self, token: u32) -> Vec<Report> {
+        let mut t = self.telemetry.lock().unwrap();
+        t.drain(..).filter(|(tok, _)| *tok == token).map(|(_, r)| r).collect()
+    }
+
+    fn reset_queues(&self) {
+        self.telemetry.lock().unwrap().clear();
+        let mut q = self.q.lock().unwrap();
+        q.nacks.clear();
+        q.audio.clear();
+        q.video.clear();
+        q.gen += 1;
+        q.wake = true;
+        self.backlog.store(0, Relaxed);
+        self.cv.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_pace_mbps(&self, mbps: u64) {
+        self.pace_mbps.store(mbps.clamp(20, 2000), Relaxed);
+    }
+
+    /// How long the video bytes still waiting to be sent take at the current pacing rate.
+    #[allow(dead_code)]
+    pub fn backlog_us(&self) -> u64 {
+        let b = self.backlog.load(Relaxed).max(0) as u64;
+        b * 8 / self.pace_mbps.load(Relaxed).max(20)
+    }
+
+    /// One encoded access unit; `token` is captured by the caller so frames never leak across sessions.
+    pub fn send_frame(&self, data: Vec<u8>, key: bool, capture_us: u64, frame_id: u32, token: u32) {
+        self.backlog.fetch_add(data.len() as i64, Relaxed);
+        let mut q = self.q.lock().unwrap();
+        q.video.push_back(VideoJob { data, key, capture_us, frame_id, token });
+        q.wake = true;
+        self.cv.notify_one();
+    }
+
+    /// Interleaved s16 PCM, sent ahead of video. Not retransmitted.
+    pub fn send_audio(&self, pcm: &[i16], channels: u8, rate: u32, capture_us: u64, token: u32) {
+        if channels == 0 || token == 0 {
+            return;
+        }
+        let seq = self.audio_seq.fetch_add(1, Relaxed) as u32 + 1;
+        let mut w = Writer::with_capacity(32 + pcm.len() * 2);
+        w.udp_header(U_AUDIO, 0, token)
+            .u32(seq)
+            .u64(capture_us)
+            .u32(rate)
+            .u8(channels)
+            .u16((pcm.len() / channels as usize) as u16);
+        for &v in pcm {
+            w.i16(v);
+        }
+        let mut q = self.q.lock().unwrap();
+        q.audio.push((w.0, token));
+        q.wake = true;
+        self.cv.notify_one();
+    }
+
+    fn recv_loop(&self) {
+        let mut buf = [0u8; 2048];
+        loop {
+            // Windows reports ICMP "port unreachable" from an earlier send as an error here: ignore.
+            let Ok((n, from)) = self.sock.recv_from(&mut buf) else { continue };
+            let recv_us = now_us();
+            if n >= 8 {
+                self.handle(&buf[..n], from, recv_us);
+            }
+        }
+    }
+
+    fn handle(&self, p: &[u8], from: SocketAddr, recv_us: u64) {
+        let mut r = Reader::new(p);
+        let (Some(MAGIC), Some(ty), Some(_), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
+        let SocketAddr::V4(from4) = from else { return };
+        let (cur, telem, handlers) = {
+            let pr = self.peer.read().unwrap();
+            if pr.token == 0 || tok != pr.token || pr.allowed != Some(*from4.ip()) {
+                return;
+            }
+            (pr.token, pr.telemetry, pr.handlers.clone())
+        };
+        match ty {
+            U_HELLO => {
+                let is_new = {
+                    let mut pr = self.peer.write().unwrap();
+                    let new = pr.addr != Some(from);
+                    pr.addr = Some(from);
+                    new
+                };
+                if is_new {
+                    super::log(format!("client UDP endpoint {from}"));
+                    if let Some(h) = handlers {
+                        (h.ready)();
+                    }
+                }
+                self.wake();
+            }
+            U_MOUSE_MOVE => {
+                let (Some(seq), Some(x), Some(y)) = (r.u32(), r.u16(), r.u16()) else { return };
+                {
+                    let mut pr = self.peer.write().unwrap();
+                    // Drop reordered (older) moves; tolerate wrap-around.
+                    if seq.wrapping_sub(pr.last_mouse_seq) > 1 << 31 || seq == pr.last_mouse_seq {
+                        return;
+                    }
+                    pr.last_mouse_seq = seq;
+                }
+                if let Some(h) = handlers {
+                    (h.mouse_move)(x, y);
+                }
+            }
+            U_MOUSE_REL => {
+                // Deltas add up: never drop these as "old".
+                let (Some(_), Some(dx), Some(dy)) = (r.u32(), r.u16(), r.u16()) else { return };
+                if let Some(h) = handlers {
+                    (h.mouse_rel)(dx as i16, dy as i16);
+                }
+            }
+            U_NACK => {
+                let (Some(fid), Some(n)) = (r.u32(), r.u16()) else { return };
+                let mut idx = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let Some(i) = r.u16() else { return };
+                    idx.push(i);
+                }
+                let mut q = self.q.lock().unwrap();
+                q.nacks.push((fid, idx, cur));
+                q.wake = true;
+                self.cv.notify_one();
+            }
+            U_PING => {
+                let Some(t0) = r.u64() else { return };
+                let mut w = Writer::with_capacity(32);
+                w.udp_header(U_PONG, 0, cur).u64(t0);
+                if telem {
+                    w.u64(recv_us);
+                }
+                w.u64(now_us());
+                let _ = self.sock.send_to(&w.0, from);
+            }
+            U_TELEMETRY if telem => {
+                if let Some(rep) = Report::parse(&p[8..]) {
+                    let mut t = self.telemetry.lock().unwrap();
+                    if t.len() >= 32 {
+                        t.pop_front();
+                    }
+                    t.push_back((cur, rep));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn wake(&self) {
+        let mut q = self.q.lock().unwrap();
+        q.wake = true;
+        self.cv.notify_one();
+    }
+
+    fn target(&self) -> (Option<SocketAddr>, u32) {
+        let p = self.peer.read().unwrap();
+        (p.addr, p.token)
+    }
+
+    fn send_raw(&self, pkt: &[u8], to: SocketAddr) {
+        for attempt in 0..4 {
+            match self.sock.send_to(pkt, to) {
+                Ok(_) => return,
+                Err(e) if attempt < 3 && e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_micros(50))
+                }
+                Err(_) => break,
+            }
+        }
+        self.stats.send_errors.fetch_add(1, Relaxed);
+    }
+}
+
+fn raise_priority() {
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+/// An access unit kept for NACK retransmits.
+struct Entry {
+    data: Vec<u8>,
+    key: bool,
+    capture_us: u64,
+    frame_id: u32,
+    token: u32,
+    count: usize,
+    sent: Cell<usize>,
+    /// When each fragment was last retransmitted (now_us, 0 = never).
+    rtx_at: Vec<Cell<u64>>,
+}
+
+/// State owned by the send thread.
+struct Sender {
+    udp: Arc<Udp>,
+    gen: u64,
+    history: HashMap<u32, Rc<Entry>>,
+    order: VecDeque<u32>,
+    last_frame_id: u32,
+    last_send: Option<Instant>,
+    pace_next: Option<Instant>,
+    mbps: u64,
+    scratch: Vec<u8>,
+}
+
+impl Sender {
+    fn new(udp: Arc<Udp>) -> Self {
+        Sender {
+            udp,
+            gen: 0,
+            history: HashMap::new(),
+            order: VecDeque::new(),
+            last_frame_id: 0,
+            last_send: None,
+            pace_next: None,
+            mbps: DEFAULT_PACE_MBPS,
+            scratch: vec![0u8; VIDEO_HEADER + MAX_PAYLOAD],
+        }
+    }
+
+    fn run(mut self) {
+        loop {
+            let mut video = None;
+            let mut has_high;
+            {
+                let mut q = self.udp.q.lock().unwrap();
+                if q.gen != self.gen {
+                    self.gen = q.gen;
+                    self.history.clear();
+                    self.order.clear();
+                    self.last_frame_id = 0;
+                    self.last_send = None;
+                    self.pace_next = None;
+                }
+                has_high = !q.nacks.is_empty() || !q.audio.is_empty();
+                if !has_high {
+                    video = q.video.pop_front();
+                }
+                if !has_high && video.is_none() {
+                    // Idle: wait for work or the next heartbeat.
+                    let wait = match self.last_send {
+                        Some(t) if self.last_frame_id != 0 => {
+                            Duration::from_millis(20).saturating_sub(t.elapsed()).max(Duration::from_millis(1))
+                        }
+                        _ => Duration::from_millis(50),
+                    };
+                    if !q.wake {
+                        q = self.udp.cv.wait_timeout(q, wait).unwrap().0;
+                    }
+                    q.wake = false;
+                    has_high = false;
+                }
+            }
+            self.mbps = self.udp.pace_mbps.load(Relaxed).max(20);
+            if has_high {
+                self.drain_high();
+            }
+            if let Some(job) = video {
+                self.process_video(job);
+            }
+            if self.last_frame_id != 0 && self.last_send.is_some_and(|t| t.elapsed() >= Duration::from_millis(20)) {
+                self.heartbeat();
+            }
+        }
+    }
+
+    /// Absolute byte-based schedule with 16 KB of burst credit; spins for short waits
+    /// (Windows sleeps are too coarse for sub-millisecond pacing).
+    fn charge(&mut self, wire: usize, allow_wait: bool) {
+        let now = Instant::now();
+        let burst = Duration::from_nanos(16_384 * 8_000 / self.mbps);
+        let floor = now.checked_sub(burst).unwrap_or(now);
+        let next = match self.pace_next {
+            Some(t) if t >= floor => t,
+            _ => floor,
+        };
+        let next = next + Duration::from_nanos(wire as u64 * 8_000 / self.mbps);
+        self.pace_next = Some(next);
+        if !allow_wait || next <= now {
+            return;
+        }
+        let wait = next - now;
+        if wait >= Duration::from_micros(80) {
+            if wait > Duration::from_millis(2) {
+                std::thread::sleep(wait - Duration::from_millis(1));
+            }
+            while Instant::now() < next {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn send_fragment(&mut self, e: &Entry, idx: usize, to: SocketAddr) -> usize {
+        let start = idx * MAX_PAYLOAD;
+        let end = (start + MAX_PAYLOAD).min(e.data.len());
+        let n = end.saturating_sub(start);
+        let s = &mut self.scratch;
+        s[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+        s[2] = U_VIDEO;
+        s[3] = e.key as u8;
+        s[4..8].copy_from_slice(&e.token.to_le_bytes());
+        s[8..12].copy_from_slice(&e.frame_id.to_le_bytes());
+        s[12..14].copy_from_slice(&(idx as u16).to_le_bytes());
+        s[14..16].copy_from_slice(&(e.count as u16).to_le_bytes());
+        s[16..24].copy_from_slice(&e.capture_us.to_le_bytes());
+        s[VIDEO_HEADER..VIDEO_HEADER + n].copy_from_slice(&e.data[start..end]);
+        let len = VIDEO_HEADER + n;
+        let pkt = std::mem::take(&mut self.scratch);
+        self.udp.send_raw(&pkt[..len], to);
+        self.scratch = pkt;
+        len
+    }
+
+    fn drain_high(&mut self) {
+        let (nacks, audio) = {
+            let mut q = self.udp.q.lock().unwrap();
+            (std::mem::take(&mut q.nacks), std::mem::take(&mut q.audio))
+        };
+        let (Some(to), cur) = self.udp.target() else { return };
+        if cur == 0 {
+            return;
+        }
+        for (pkt, tok) in &audio {
+            if *tok == cur {
+                self.udp.send_raw(pkt, to);
+            }
+        }
+        let mut retrans = 0u64;
+        let mut deduped = 0u64;
+        let now = now_us();
+        let fresh = |e: &Entry, i: usize, deduped: &mut u64| {
+            let t = e.rtx_at[i].get();
+            if t != 0 && now.saturating_sub(t) < RTX_DEDUPE_US {
+                *deduped += 1;
+                return false;
+            }
+            e.rtx_at[i].set(now);
+            true
+        };
+        for (fid, idx, tok) in nacks {
+            if tok != cur {
+                continue;
+            }
+            let Some(e) = self.history.get(&fid).cloned() else { continue };
+            if e.token != cur {
+                continue;
+            }
+            let limit = e.sent.get();
+            if limit == 0 {
+                continue;
+            }
+            if idx.is_empty() {
+                for i in 0..limit {
+                    if !fresh(&e, i, &mut deduped) {
+                        continue;
+                    }
+                    let len = self.send_fragment(&e, i, to);
+                    retrans += 1;
+                    self.charge(len + 42, limit > 4);
+                }
+            } else {
+                let pace = idx.len() > 4;
+                for i in idx {
+                    if (i as usize) < limit && fresh(&e, i as usize, &mut deduped) {
+                        let len = self.send_fragment(&e, i as usize, to);
+                        retrans += 1;
+                        self.charge(len + 42, pace);
+                    }
+                }
+            }
+        }
+        if retrans > 0 {
+            self.udp.stats.retransmits.fetch_add(retrans, Relaxed);
+        }
+        if deduped > 0 {
+            self.udp.stats.retx_deduped.fetch_add(deduped, Relaxed);
+        }
+    }
+
+    fn process_video(&mut self, job: VideoJob) {
+        let total = job.data.len() as i64;
+        let (to, cur) = self.udp.target();
+        let (Some(to), true) = (to, cur != 0 && job.token == cur) else {
+            self.udp.backlog.fetch_sub(total, Relaxed);
+            return;
+        };
+        let count = job.data.len().div_ceil(MAX_PAYLOAD).max(1);
+        if count > u16::MAX as usize {
+            self.udp.backlog.fetch_sub(total, Relaxed);
+            return;
+        }
+        let tx_start = now_us();
+        let e = Rc::new(Entry {
+            data: job.data,
+            key: job.key,
+            capture_us: job.capture_us,
+            frame_id: job.frame_id,
+            token: job.token,
+            count,
+            sent: Cell::new(0),
+            rtx_at: vec![Cell::new(0); count],
+        });
+        // In the history before packet 0, so mid-frame NACKs for sent fragments are served.
+        self.history.insert(e.frame_id, e.clone());
+        self.order.push_back(e.frame_id);
+        if self.order.len() > HISTORY {
+            if let Some(old) = self.order.pop_front() {
+                self.history.remove(&old);
+            }
+        }
+        let paced = count > 16;
+        let mut unsent = total;
+        for i in 0..count {
+            let len = self.send_fragment(&e, i, to);
+            e.sent.set(i + 1);
+            let payload = (len - VIDEO_HEADER) as i64;
+            unsent -= payload;
+            self.udp.backlog.fetch_sub(payload, Relaxed);
+            if paced {
+                if (i + 1) % 4 == 0 && i + 1 < count {
+                    let has_high = {
+                        let q = self.udp.q.lock().unwrap();
+                        !q.nacks.is_empty() || !q.audio.is_empty()
+                    };
+                    if has_high {
+                        self.drain_high();
+                    }
+                }
+                self.charge(len + 42, i + 1 < count);
+            } else {
+                self.charge(len + 42, false);
+            }
+        }
+        if unsent != 0 {
+            self.udp.backlog.fetch_sub(unsent, Relaxed);
+        }
+        self.last_frame_id = e.frame_id;
+        self.last_send = Some(Instant::now());
+        let s = &self.udp.stats;
+        s.frames.fetch_add(1, Relaxed);
+        s.bytes.fetch_add(total as u64, Relaxed);
+        s.cap_to_tx_sum_us.fetch_add(tx_start.saturating_sub(e.capture_us), Relaxed);
+    }
+
+    fn heartbeat(&mut self) {
+        let (Some(to), cur) = self.udp.target() else { return };
+        if cur == 0 {
+            return;
+        }
+        let mut w = Writer::with_capacity(12);
+        w.udp_header(U_HEARTBEAT, 0, cur).u32(self.last_frame_id);
+        self.udp.send_raw(&w.0, to);
+        self.last_send = Some(Instant::now());
+    }
+}

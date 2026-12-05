@@ -1,0 +1,22 @@
+#!/bin/zsh
+# GNU windres shim for cross builds: translates the windres arguments embed_resource uses into `zig rc`.
+set -e
+args=(/:output-format coff /:target x86_64)
+input= output=
+while (( $# )); do
+  case $1 in
+    -V|--version) echo "GNU windres (zig rc shim) 2.42"; exit 0;;
+    --input) input=$2; shift;;
+    --output) output=$2; shift;;
+    --include-dir) args+=(/i $2); shift;;
+    --include-dir=*) args+=(/i ${1#*=});;
+    --output-format=*) ;;
+    -D) args+=(/d $2); shift;;
+    -D*) args+=(/d ${1#-D});;
+    -I) args+=(/i $2); shift;;
+    -I*) args+=(/i ${1#-I});;
+    *) echo "windres shim: unknown arg $1" >&2; exit 2;;
+  esac
+  shift
+done
+exec ${ZIG:-zig} rc $args /fo $output -- $input

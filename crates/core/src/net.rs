@@ -1,0 +1,1629 @@
+//! Cross-platform networking: TCP control, UDP video reassembly + NACK, clock sync, input sending.
+
+use crate::proto::*;
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic microseconds since process start (client clock).
+/// now_us() at the top of the last udp-rx loop iteration (stall watchdog on Windows).
+pub static HB_UDP: AtomicU64 = AtomicU64::new(0);
+
+pub fn now_us() -> u64 {
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    /// 0x0 = the display's native resolution.
+    pub width: u16,
+    pub height: u16,
+    pub fps: u16,
+    pub bitrate_kbps: u32,
+    pub hevc: bool,
+    pub cursor_in_video: bool,
+    pub audio: bool,
+    pub clipboard: bool,
+    /// 0 = the host's main display.
+    pub display_id: u32,
+    pub password: String,
+    pub swap_ctrl_cmd: bool,
+    /// The window's video area in physical pixels, when the window already exists (an in-place
+    /// reconnect): sent after the password so the host starts the stream at that size.
+    pub viewport: Option<(u16, u16)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub token: u32,
+    pub udp_port: u16,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub hevc: bool,
+    pub audio: bool,
+    pub clipboard: bool,
+    pub telemetry: bool,
+    pub display_id: u32,
+    pub displays: Vec<DisplayInfo>,
+    pub host_name: String,
+    /// OS_MAC / OS_WINDOWS (HelloAck trailer).
+    pub host_os: u8,
+}
+
+impl SessionInfo {
+    pub fn display(&self) -> Option<&DisplayInfo> {
+        self.displays.iter().find(|d| d.id == self.display_id)
+    }
+}
+
+pub struct Frame {
+    pub id: u32,
+    pub key: bool,
+    pub data: Vec<u8>,
+    /// Capture time translated to the client clock (None until clock sync converges).
+    pub capture_us: Option<u64>,
+    /// Client monotonic time when the first packet of this frame arrived.
+    #[allow(dead_code)]
+    pub first_pkt_us: u64,
+    /// Client monotonic time when this frame finished reassembly and was enqueued.
+    #[allow(dead_code)]
+    pub assembled_us: u64,
+    /// True if any NACK was sent for this frame before completion.
+    #[allow(dead_code)]
+    pub had_nack: bool,
+}
+
+pub enum Event {
+    CursorShape { id: u32, hot_x: u16, hot_y: u16, w: u16, h: u16, bgra: Vec<u8> },
+    CursorSet(u32),
+    Clipboard(String),
+    StreamTargets {
+        #[allow(dead_code)]
+        reason: u8,
+        #[allow(dead_code)]
+        fps: u16,
+        #[allow(dead_code)]
+        kbps: u32,
+        #[allow(dead_code)]
+        revision: u32,
+    },
+    /// The host is about to close the session on purpose (BYE_* reason).
+    Bye(u8),
+    Disconnected(String),
+}
+
+/// PCM from the host, waiting to be played. The player pulls; the UDP thread pushes.
+#[derive(Default)]
+pub struct AudioQueue {
+    inner: Mutex<AudioInner>,
+    pub packets: AtomicU64,
+    pub lost: AtomicU64,
+}
+
+#[derive(Default)]
+struct AudioInner {
+    samples: VecDeque<i16>,
+    rate: u32,
+    channels: u16,
+    last_seq: u32,
+    playing: bool,
+}
+
+impl AudioQueue {
+    /// (sample rate, channels) of the stream, once the first packet arrived.
+    pub fn format(&self) -> Option<(u32, u16)> {
+        let i = self.inner.lock().unwrap();
+        (i.rate != 0).then_some((i.rate, i.channels))
+    }
+
+    fn push(&self, seq: u32, rate: u32, channels: u16, pcm: &[u8]) {
+        let mut i = self.inner.lock().unwrap();
+        if i.rate != rate || i.channels != channels {
+            i.samples.clear();
+            i.rate = rate;
+            i.channels = channels;
+        } else if i.last_seq != 0 && seq != i.last_seq.wrapping_add(1) {
+            let gap = seq.wrapping_sub(i.last_seq).wrapping_sub(1);
+            if gap < 1000 {
+                self.lost.fetch_add(gap as u64, Relaxed);
+            } else {
+                return; // late duplicate / reordered packet
+            }
+        }
+        i.last_seq = seq;
+        i.samples.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+        // Never let latency build up: keep at most ~120 ms queued.
+        let max = (rate as usize * channels as usize) * 120 / 1000;
+        let len = i.samples.len();
+        if len > max {
+            let target = (rate as usize * channels as usize) * 40 / 1000;
+            let drop = len - target;
+            i.samples.drain(..drop - drop % channels.max(1) as usize);
+        }
+        self.packets.fetch_add(1, Relaxed);
+    }
+
+    /// Fills `out` (interleaved). Waits for `prebuffer_ms` after an underrun so playback
+    /// doesn't stutter; returns how many samples were real audio.
+    pub fn pop(&self, out: &mut [i16], prebuffer_ms: u32) -> usize {
+        let mut i = self.inner.lock().unwrap();
+        let per_ms = (i.rate as usize * i.channels as usize) / 1000;
+        if !i.playing {
+            if per_ms == 0 || i.samples.len() < per_ms * prebuffer_ms as usize {
+                out.fill(0);
+                return 0;
+            }
+            i.playing = true;
+        }
+        let n = out.len().min(i.samples.len());
+        for (o, s) in out.iter_mut().zip(i.samples.drain(..n)) {
+            *o = s;
+        }
+        out[n..].fill(0);
+        if n < out.len() {
+            i.playing = false; // underrun: rebuffer
+        }
+        n
+    }
+
+    pub fn queued_ms(&self) -> u32 {
+        let i = self.inner.lock().unwrap();
+        let per_ms = (i.rate as usize * i.channels as usize) / 1000;
+        if per_ms == 0 { 0 } else { (i.samples.len() / per_ms) as u32 }
+    }
+}
+
+/// Closes a connection on drop: stops the UDP thread and shuts the TCP socket so the
+/// host ends the session immediately.
+pub struct Closer {
+    stop: Arc<AtomicBool>,
+    tcp: TcpStream,
+}
+
+impl Drop for Closer {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        let _ = self.tcp.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+const MAX_TELEM_SAMPLES: usize = 512;
+const KEYFRAME_COOLDOWN_US: u64 = 200_000;
+const NACK_TRIES: u8 = u8::MAX;
+
+#[derive(Default)]
+struct TelemetrySamples {
+    rtt: Vec<u32>,
+    cap_to_rx: Vec<u32>,
+    reasm: Vec<u32>,
+    queue: Vec<u32>,
+    decode: Vec<u32>,
+    present: Vec<u32>,
+    e2e: Vec<u32>,
+}
+
+fn push_capped(v: &mut Vec<u32>, us: u64) {
+    if v.len() < MAX_TELEM_SAMPLES {
+        v.push(us.min(u32::MAX as u64) as u32);
+    }
+}
+
+fn p95_index(len: usize) -> usize {
+    ((len * 95 + 99) / 100).saturating_sub(1).min(len - 1)
+}
+
+fn avg_p95(v: &mut [u32]) -> (u32, u32) {
+    if v.is_empty() {
+        return (0, 0);
+    }
+    let sum: u64 = v.iter().map(|&x| x as u64).sum();
+    let avg = (sum / v.len() as u64).min(u32::MAX as u64) as u32;
+    v.sort_unstable();
+    let p95 = v[p95_index(v.len())];
+    (avg, p95)
+}
+
+fn min_p95(v: &mut [u32]) -> (u32, u32) {
+    if v.is_empty() {
+        return (0, 0);
+    }
+    v.sort_unstable();
+    (v[0], v[p95_index(v.len())])
+}
+
+#[derive(Default)]
+pub struct Stats {
+    // 1 s HUD / console counters (reset by take())
+    pub frames: AtomicU64,
+    pub bytes: AtomicU64,
+    pub nacks: AtomicU64,
+    pub dropped: AtomicU64,
+    pub keyframe_requests: AtomicU64,
+    pub rendered: AtomicU64,
+    pub lat_sum: AtomicU64,
+    pub lat_n: AtomicU64,
+    pub lat_max: AtomicU64,
+    pub net_sum: AtomicU64,
+    pub net_n: AtomicU64,
+    pub queue_sum: AtomicU64,
+    pub queue_n: AtomicU64,
+    pub decode_sum: AtomicU64,
+    pub decode_n: AtomicU64,
+    pub present_sum: AtomicU64,
+    pub present_n: AtomicU64,
+    pub rtt_us: AtomicU64,
+
+    // Live adaptive targets from host (T_STREAM_TARGETS) & display flags
+    pub target_fps: AtomicU32,
+    pub target_kbps: AtomicU32,
+    pub flag_vsync: AtomicBool,
+    pub flag_tearing: AtomicBool,
+    /// Set true once renderer + decoder (or headless consumer) are ready to receive video.
+    pub video_ready: AtomicBool,
+    /// Announced stream size change: w << 48 | h << 32 | first frame id (0 = none pending).
+    pub pending_size: AtomicU64,
+
+    // Dedicated telemetry cumulative u32 counters (never reset by take())
+    telem_frames_rx: AtomicU32,
+    telem_frames_rendered: AtomicU32,
+    telem_drops_net: AtomicU32,
+    telem_drops_decode: AtomicU32,
+    telem_nacks_sent: AtomicU32,
+    telem_keyframe_reqs: AtomicU32,
+    telem_pkts_expected: AtomicU32,
+    telem_pkts_missing_orig: AtomicU32,
+    /// Same, for large frames only: burst loss hits these, random loss hits all frames alike.
+    telem_pkts_expected_big: AtomicU32,
+    telem_pkts_missing_big: AtomicU32,
+
+    // Dedicated telemetry 500 ms interval state (drained only by UdpRx::send_telemetry)
+    telem_mft_queued_max: AtomicU32,
+    telem_decode_queue_max: AtomicU32,
+    telem_samples: Mutex<TelemetrySamples>,
+}
+
+pub struct StatsSnapshot {
+    pub frames: u64,
+    pub bytes: u64,
+    pub nacks: u64,
+    pub dropped: u64,
+    pub keyframe_requests: u64,
+    pub rendered: u64,
+    #[allow(dead_code)]
+    pub latency_avg_ms: f64,
+    pub latency_max_ms: f64,
+    pub net_avg_ms: f64,
+    #[allow(dead_code)]
+    pub queue_avg_ms: f64,
+    #[allow(dead_code)]
+    pub decode_avg_ms: f64,
+    #[allow(dead_code)]
+    pub present_avg_ms: f64,
+    pub rtt_ms: f64,
+    #[allow(dead_code)]
+    pub target_fps: u32,
+    #[allow(dead_code)]
+    pub target_kbps: u32,
+}
+
+impl Stats {
+    pub fn record_rtt(&self, us: u64) {
+        self.rtt_us.store(us, Relaxed);
+        push_capped(&mut self.telem_samples.lock().unwrap().rtt, us);
+    }
+
+    pub fn record_cap_to_rx(&self, us: u64) {
+        push_capped(&mut self.telem_samples.lock().unwrap().cap_to_rx, us);
+    }
+
+    pub fn record_reasm(&self, us: u64) {
+        push_capped(&mut self.telem_samples.lock().unwrap().reasm, us);
+    }
+
+    #[allow(dead_code)]
+    pub fn record_queue_wait(&self, us: u64) {
+        self.queue_sum.fetch_add(us, Relaxed);
+        self.queue_n.fetch_add(1, Relaxed);
+        push_capped(&mut self.telem_samples.lock().unwrap().queue, us);
+    }
+
+    pub fn record_end_to_end(&self, us: u64) {
+        self.lat_sum.fetch_add(us, Relaxed);
+        self.lat_n.fetch_add(1, Relaxed);
+        self.lat_max.fetch_max(us, Relaxed);
+        push_capped(&mut self.telem_samples.lock().unwrap().e2e, us);
+    }
+
+    #[allow(dead_code)]
+    pub fn record_decode(&self, us: u64) {
+        self.decode_sum.fetch_add(us, Relaxed);
+        self.decode_n.fetch_add(1, Relaxed);
+        push_capped(&mut self.telem_samples.lock().unwrap().decode, us);
+    }
+
+    #[allow(dead_code)]
+    pub fn record_present(&self, us: u64) {
+        self.present_sum.fetch_add(us, Relaxed);
+        self.present_n.fetch_add(1, Relaxed);
+        push_capped(&mut self.telem_samples.lock().unwrap().present, us);
+    }
+
+    pub fn record_frame_rx(&self) {
+        self.frames.fetch_add(1, Relaxed);
+        self.telem_frames_rx.fetch_add(1, Relaxed);
+    }
+
+    pub fn record_rendered(&self) {
+        self.rendered.fetch_add(1, Relaxed);
+        self.telem_frames_rendered.fetch_add(1, Relaxed);
+    }
+
+    pub fn record_drop_net(&self, n: u64) {
+        if n > 0 {
+            self.dropped.fetch_add(n, Relaxed);
+            self.telem_drops_net.fetch_add(n as u32, Relaxed);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_drop_decode(&self, n: u64) {
+        if n > 0 {
+            self.dropped.fetch_add(n, Relaxed);
+            self.telem_drops_decode.fetch_add(n as u32, Relaxed);
+        }
+    }
+
+    pub fn record_nack_sent(&self) {
+        self.nacks.fetch_add(1, Relaxed);
+        self.telem_nacks_sent.fetch_add(1, Relaxed);
+    }
+
+    pub fn record_keyframe_req(&self) {
+        self.keyframe_requests.fetch_add(1, Relaxed);
+        self.telem_keyframe_reqs.fetch_add(1, Relaxed);
+    }
+
+    pub fn add_pkts_expected(&self, n: u32, big: bool) {
+        if n > 0 {
+            self.telem_pkts_expected.fetch_add(n, Relaxed);
+            if big {
+                self.telem_pkts_expected_big.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
+    pub fn add_pkts_missing_orig(&self, n: u32, big: bool) {
+        if n > 0 {
+            self.telem_pkts_missing_orig.fetch_add(n, Relaxed);
+            if big {
+                self.telem_pkts_missing_big.fetch_add(n, Relaxed);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_mft_queued(&self, depth: u32) {
+        self.telem_mft_queued_max.fetch_max(depth, Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn record_decode_queue_len(&self, len: u32) {
+        self.telem_decode_queue_max.fetch_max(len, Relaxed);
+    }
+
+    fn drain_telemetry_samples(&self) -> (TelemetrySamples, u16, u16) {
+        let samples = std::mem::take(&mut *self.telem_samples.lock().unwrap());
+        let mft_max = self.telem_mft_queued_max.swap(0, Relaxed).min(u16::MAX as u32) as u16;
+        let q_max = self.telem_decode_queue_max.swap(0, Relaxed).min(u16::MAX as u32) as u16;
+        (samples, mft_max, q_max)
+    }
+
+    pub fn take(&self) -> StatsSnapshot {
+        let avg = |s: &AtomicU64, n: &AtomicU64| {
+            let s = s.swap(0, Relaxed);
+            let n = n.swap(0, Relaxed);
+            if n == 0 { 0.0 } else { s as f64 / n as f64 / 1000.0 }
+        };
+        StatsSnapshot {
+            frames: self.frames.swap(0, Relaxed),
+            bytes: self.bytes.swap(0, Relaxed),
+            nacks: self.nacks.swap(0, Relaxed),
+            dropped: self.dropped.swap(0, Relaxed),
+            keyframe_requests: self.keyframe_requests.swap(0, Relaxed),
+            rendered: self.rendered.swap(0, Relaxed),
+            latency_max_ms: self.lat_max.swap(0, Relaxed) as f64 / 1000.0,
+            latency_avg_ms: avg(&self.lat_sum, &self.lat_n),
+            net_avg_ms: avg(&self.net_sum, &self.net_n),
+            queue_avg_ms: avg(&self.queue_sum, &self.queue_n),
+            decode_avg_ms: avg(&self.decode_sum, &self.decode_n),
+            present_avg_ms: avg(&self.present_sum, &self.present_n),
+            rtt_ms: self.rtt_us.load(Relaxed) as f64 / 1000.0,
+            target_fps: self.target_fps.load(Relaxed),
+            target_kbps: self.target_kbps.load(Relaxed),
+        }
+    }
+}
+
+/// NTP-style offset estimate from UDP ping/pong; keeps the lowest-RTT sample.
+#[derive(Default)]
+pub struct ClockSync {
+    offset: AtomicI64,
+    valid: AtomicBool,
+    samples: Mutex<Vec<(u64, i64)>>,
+}
+
+impl ClockSync {
+    fn add(&self, rtt: u64, offset: i64) {
+        let mut s = self.samples.lock().unwrap();
+        s.push((rtt, offset));
+        if s.len() > 32 {
+            s.remove(0);
+        }
+        if let Some(best) = s.iter().min_by_key(|(r, _)| *r) {
+            self.offset.store(best.1, Relaxed);
+            self.valid.store(true, Relaxed);
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.valid.load(Relaxed)
+    }
+
+    pub fn host_to_local(&self, host_us: u64) -> Option<u64> {
+        if !self.valid.load(Relaxed) {
+            return None;
+        }
+        let v = host_us as i64 - self.offset.load(Relaxed);
+        (v >= 0).then_some(v as u64)
+    }
+}
+
+/// One line in client.log (Windows) or stderr.
+fn crumb(msg: &str) {
+    crate::crumb(msg);
+}
+
+pub fn write_msg(s: &mut TcpStream, ty: u8, payload: &[u8]) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(payload.len() + 5);
+    buf.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+    buf.push(ty);
+    buf.extend_from_slice(payload);
+    s.write_all(&buf)
+}
+
+pub fn read_msg(s: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+    let mut len = [0u8; 4];
+    s.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if len == 0 || len > 1 << 20 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad message length"));
+    }
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body)?;
+    let ty = body[0];
+    body.remove(0);
+    Ok((ty, body))
+}
+
+/// Everything the UI thread needs to send input. Mouse moves go over UDP
+/// (newest wins), everything that must not be lost goes over TCP.
+pub struct InputSender {
+    /// Messages for the "tcp-tx" thread. Callers (UDP thread, renderer, UI) never touch the
+    /// socket themselves, so a slow or stuck TCP write can't freeze video reception.
+    tcp: Mutex<Sender<Vec<u8>>>,
+    udp: UdpSocket,
+    host_udp: SocketAddr,
+    token: u32,
+    seq: AtomicU32,
+    pressed: Mutex<HashMap<u16, std::time::Instant>>,
+    stats: Arc<Stats>,
+    last_kf_req_us: AtomicU64,
+    /// Ctrl <-> Win swap; switchable during the session.
+    pub swap_ctrl_cmd: AtomicBool,
+}
+
+impl InputSender {
+    fn tcp_send(&self, ty: u8, payload: &[u8]) {
+        let mut buf = Vec::with_capacity(payload.len() + 5);
+        buf.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+        buf.push(ty);
+        buf.extend_from_slice(payload);
+        if let Ok(tx) = self.tcp.lock() {
+            let _ = tx.send(buf);
+        }
+    }
+
+    pub fn mouse_move(&self, x: u16, y: u16) {
+        let seq = self.seq.fetch_add(1, Relaxed).wrapping_add(1);
+        let mut w = Writer::with_capacity(16);
+        w.udp_header(U_MOUSE_MOVE, 0, self.token).u32(seq).u16(x).u16(y);
+        let _ = self.udp.send_to(&w.0, self.host_udp);
+    }
+
+    pub fn mouse_button(&self, button: u8, down: bool, x: u16, y: u16) {
+        let mut w = Writer::with_capacity(6);
+        w.u8(button).u8(down as u8).u16(x).u16(y);
+        self.tcp_send(T_MOUSE_BUTTON, &w.0);
+    }
+
+    /// Game mode: press/release wherever the remote pointer currently is.
+    pub fn mouse_button_here(&self, button: u8, down: bool) {
+        let mut w = Writer::with_capacity(6);
+        w.u8(button).u8(down as u8 | 2).u16(0).u16(0);
+        self.tcp_send(T_MOUSE_BUTTON, &w.0);
+    }
+
+    /// Game mode: raw mouse deltas.
+    pub fn mouse_relative(&self, mut dx: i32, mut dy: i32) {
+        while dx != 0 || dy != 0 {
+            let sx = dx.clamp(i16::MIN as i32, i16::MAX as i32);
+            let sy = dy.clamp(i16::MIN as i32, i16::MAX as i32);
+            dx -= sx;
+            dy -= sy;
+            let seq = self.seq.fetch_add(1, Relaxed).wrapping_add(1);
+            let mut w = Writer::with_capacity(16);
+            w.udp_header(U_MOUSE_REL, 0, self.token).u32(seq).i16(sx as i16).i16(sy as i16);
+            let _ = self.udp.send_to(&w.0, self.host_udp);
+        }
+    }
+
+    /// Plain text for the Mac clipboard.
+    pub fn clipboard(&self, text: &str) {
+        let mut w = Writer::with_capacity(text.len() + 1);
+        w.u8(0).bytes(text.as_bytes());
+        if w.0.len() < (1 << 20) - 16 {
+            self.tcp_send(T_CLIPBOARD, &w.0);
+        }
+    }
+
+    /// Press `keys` in order and release them in reverse, bypassing the Ctrl/Win swap
+    /// (scancodes are what the Mac should see: 0xE05B = Command, 0x38 = Option, 0x1D = Control).
+    pub fn combo(&self, keys: &[u16]) {
+        for &k in keys {
+            let mut w = Writer::with_capacity(3);
+            w.u16(k).u8(1);
+            self.tcp_send(T_KEY, &w.0);
+        }
+        for &k in keys.iter().rev() {
+            let mut w = Writer::with_capacity(3);
+            w.u16(k).u8(0);
+            self.tcp_send(T_KEY, &w.0);
+        }
+    }
+
+    /// Units of 1/120 wheel notch; dy > 0 scrolls up.
+    pub fn scroll(&self, dx: i16, dy: i16) {
+        let mut w = Writer::with_capacity(4);
+        w.i16(dx).i16(dy);
+        self.tcp_send(T_SCROLL, &w.0);
+    }
+
+    fn remap(&self, sc: u16) -> u16 {
+        if !self.swap_ctrl_cmd.load(Relaxed) {
+            return sc;
+        }
+        // Ctrl <-> Win so that Ctrl+C/V/Z on Windows become Cmd+C/V/Z on the Mac.
+        match sc {
+            0x001D => 0xE05B,
+            0xE05B => 0x001D,
+            0xE01D => 0xE05C,
+            0xE05C => 0xE01D,
+            x => x,
+        }
+    }
+
+    /// `scancode`: PC Set-1, extended keys as 0xE0xx.
+    pub fn key(&self, scancode: u16, down: bool) {
+        let sc = self.remap(scancode);
+        let repeat = {
+            let mut p = self.pressed.lock().unwrap();
+            let now = std::time::Instant::now();
+            if down {
+                match p.insert(sc, now) {
+                    // Auto-repeat comes every <= 0.5 s after <= 1 s delay. An older entry means the
+                    // key-up was lost (window switch, swallowed by another hook): lift it first so the
+                    // Mac sees a fresh press instead of a "repeat" that input methods ignore.
+                    Some(prev) if now.duration_since(prev) > std::time::Duration::from_millis(1100) => {
+                        let msg = format!("key heal: sc=0x{sc:x} stuck {} ms", now.duration_since(prev).as_millis());
+                        crate::crumb(&msg);
+                        let mut w = Writer::with_capacity(3);
+                        w.u16(sc).u8(0);
+                        self.tcp_send(T_KEY, &w.0);
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            } else {
+                p.remove(&sc);
+                false
+            }
+        };
+        let mut w = Writer::with_capacity(3);
+        w.u16(sc).u8(down as u8 | (repeat as u8) << 1);
+        self.tcp_send(T_KEY, &w.0);
+    }
+
+    /// Lift every key we pressed (focus lost) so nothing sticks on the Mac.
+    pub fn release_all(&self) {
+        let keys: Vec<u16> = self.pressed.lock().unwrap().drain().map(|(k, _)| k).collect();
+        for sc in keys {
+            let mut w = Writer::with_capacity(3);
+            w.u16(sc).u8(0);
+            self.tcp_send(T_KEY, &w.0);
+        }
+        self.tcp_send(T_RELEASE_ALL, &[]);
+    }
+
+    /// The window's video area in physical pixels: the host streams at most that much
+    /// (same aspect ratio), so a small window costs less and is shown 1:1 without rescaling.
+    pub fn viewport(&self, w: u32, h: u32) {
+        let mut wr = Writer::with_capacity(4);
+        wr.u16(w.min(65535) as u16).u16(h.min(65535) as u16);
+        self.tcp_send(T_VIEWPORT, &wr.0);
+    }
+
+    /// Tells the host whether the window is visible, so a minimized session costs almost nothing.
+    pub fn set_visible(&self, visible: bool) {
+        self.tcp_send(T_VISIBILITY, &[visible as u8]);
+    }
+
+    /// Immediate keyframe request (manual refresh or new stream start).
+    pub fn request_keyframe(&self) {
+        let now = now_us().max(1);
+        self.last_kf_req_us.store(now, Relaxed);
+        self.tcp_send(T_REQUEST_KEYFRAME, &[]);
+        self.stats.record_keyframe_req();
+    }
+
+    /// Shared 200 ms rate-limited keyframe request used by both UDP reassembly and decoder.
+    pub fn request_keyframe_throttled(&self) -> bool {
+        let now = now_us().max(1);
+        loop {
+            let prev = self.last_kf_req_us.load(Relaxed);
+            if prev != 0 && now.saturating_sub(prev) < KEYFRAME_COOLDOWN_US {
+                return false;
+            }
+            if self.last_kf_req_us.compare_exchange_weak(prev, now, Relaxed, Relaxed).is_ok() {
+                self.tcp_send(T_REQUEST_KEYFRAME, &[]);
+                self.stats.record_keyframe_req();
+                return true;
+            }
+        }
+    }
+}
+
+pub struct Client {
+    pub info: SessionInfo,
+    pub input: Arc<InputSender>,
+    pub stats: Arc<Stats>,
+    pub audio: Arc<AudioQueue>,
+    pub frames: Receiver<Frame>,
+    pub events: Receiver<Event>,
+    pub closer: Closer,
+}
+
+impl Client {
+    /// Signals `udp-rx` to send `U_HELLO` and start receiving video.
+    pub fn signal_video_ready(&self) {
+        self.stats.video_ready.store(true, Relaxed);
+    }
+}
+
+pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
+    let addr = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {host}"))?
+        .find(|a| a.is_ipv4())
+        .ok_or_else(|| anyhow!("no IPv4 address for {host}"))?;
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .with_context(|| format!("connect {addr}"))?;
+    tcp.set_nodelay(true)?;
+
+    let pw = p.password.as_bytes();
+    let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
+        | if p.audio { F_AUDIO } else { 0 }
+        | if p.clipboard { F_CLIPBOARD } else { 0 }
+        | F_TELEMETRY;
+    let mut w = Writer::default();
+    w.u16(VERSION)
+        .u16(p.width)
+        .u16(p.height)
+        .u16(p.fps)
+        .u32(p.bitrate_kbps)
+        .u8(p.hevc as u8)
+        .u8(flags)
+        .u32(p.display_id)
+        .u16(pw.len() as u16)
+        .bytes(pw);
+    if let Some((vw, vh)) = p.viewport.filter(|v| v.0 > 0 && v.1 > 0) {
+        w.u16(vw).u16(vh);
+    }
+    write_msg(&mut tcp, T_HELLO, &w.0)?;
+
+    tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let (ty, body) = read_msg(&mut tcp).context("waiting for HelloAck")?;
+    tcp.set_read_timeout(None)?;
+    if ty != T_HELLO_ACK {
+        bail!("unexpected reply type {ty:#x}");
+    }
+    let mut r = Reader::new(&body);
+    let status = r.u8().ok_or_else(|| anyhow!("short HelloAck"))?;
+    match status {
+        0 => {}
+        1 => bail!("密码错误 (wrong password)"),
+        2 => bail!("版本不匹配：请把被控端和控制端更新到同一版本 (protocol mismatch)"),
+        _ => bail!("被控端无法开始采集/编码，请检查 Mac 的屏幕录制权限 (host failed to start capture)"),
+    }
+    let parse = || -> Option<SessionInfo> {
+        let mut r = Reader::new(&body[1..]);
+        Some(SessionInfo {
+            token: r.u32()?,
+            udp_port: r.u16()?,
+            width: r.u16()? as u32,
+            height: r.u16()? as u32,
+            fps: r.u16()? as u32,
+            bitrate_kbps: r.u32()?,
+            hevc: r.u8()? == 1,
+            audio: false,
+            clipboard: false,
+            telemetry: false,
+            display_id: 0,
+            displays: Vec::new(),
+            host_name: String::new(),
+            host_os: OS_MAC,
+        })
+        .and_then(|mut info| {
+            let granted = r.u8()?;
+            info.audio = granted & F_AUDIO != 0;
+            info.clipboard = granted & F_CLIPBOARD != 0;
+            info.telemetry = granted & F_TELEMETRY != 0;
+            info.display_id = r.u32()?;
+            info.displays = read_displays(&mut r)?;
+            info.host_name = r.str8()?;
+            info.host_os = r.u8().unwrap_or(OS_MAC);
+            Some(info)
+        })
+    };
+    let info = parse().ok_or_else(|| anyhow!("short HelloAck"))?;
+
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+    // Big enough for a 4K keyframe burst; macOS caps it at kern.ipc.maxsockbuf (8 MB).
+    for mb in [16, 8, 6, 4, 2] {
+        if sock.set_recv_buffer_size(mb << 20).is_ok() {
+            break;
+        }
+    }
+    let _ = sock.set_send_buffer_size(1 << 20);
+    let _ = sock.set_tos(0xB8);
+    sock.bind(&SocketAddr::from(([0, 0, 0, 0], 0)).into())?;
+    let udp: UdpSocket = sock.into();
+    udp.set_read_timeout(Some(Duration::from_millis(2)))?;
+    let host_udp = SocketAddr::new(addr.ip(), info.udp_port);
+
+    let stats = Arc::new(Stats::default());
+    stats.target_fps.store(info.fps.max(1), Relaxed);
+    stats.target_kbps.store(info.bitrate_kbps, Relaxed);
+    let clock = Arc::new(ClockSync::default());
+    let audio = Arc::new(AudioQueue::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()? };
+    let (tcp_tx, tcp_rx) = channel::<Vec<u8>>();
+    {
+        let mut w = tcp.try_clone()?;
+        std::thread::Builder::new().name("tcp-tx".into()).spawn(move || {
+            while let Ok(msg) = tcp_rx.recv() {
+                let t0 = Instant::now();
+                if w.write_all(&msg).is_err() {
+                    break;
+                }
+                let ms = t0.elapsed().as_millis();
+                if ms >= 50 {
+                    crumb(&format!("tcp write of {} bytes took {ms} ms", msg.len()));
+                }
+            }
+        })?;
+    }
+    let input_bind: SocketAddr = match host_udp {
+        SocketAddr::V4(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let input_udp = UdpSocket::bind(input_bind).context("bind input UDP socket")?;
+    input_udp.set_nonblocking(true)?;
+    let input = Arc::new(InputSender {
+        tcp: Mutex::new(tcp_tx),
+        udp: input_udp,
+        host_udp,
+        token: info.token,
+        seq: AtomicU32::new(0),
+        pressed: Mutex::new(HashMap::new()),
+        stats: stats.clone(),
+        last_kf_req_us: AtomicU64::new(0),
+        // Ctrl<->Win only makes Ctrl+C mean Cmd+C on a Mac; a Windows host gets keys as they are.
+        swap_ctrl_cmd: AtomicBool::new(p.swap_ctrl_cmd && info.host_os == OS_MAC),
+    });
+
+    let (ev_tx, ev_rx) = channel();
+    let (frame_tx, frame_rx) = channel();
+
+    {
+        let mut tcp = tcp;
+        let stop = stop.clone();
+        let stats = stats.clone();
+        std::thread::Builder::new().name("tcp-rx".into()).spawn(move || {
+            let mut last_targets_rev: Option<u32> = None;
+            let reason = loop {
+                if stop.load(Relaxed) {
+                    return; // closed on purpose: no Disconnected event
+                }
+                match read_msg(&mut tcp) {
+                    Ok((ty, body)) => {
+                        if ty == T_STREAM_SIZE && body.len() >= 8 {
+                            let mut r = Reader::new(&body);
+                            if let (Some(w), Some(h), Some(id)) = (r.u16(), r.u16(), r.u32()) {
+                                stats.pending_size.store((w as u64) << 48 | (h as u64) << 32 | id as u64, Relaxed);
+                            }
+                            continue;
+                        }
+                        if let Some(ev) = parse_event(ty, &body) {
+                            if let Event::StreamTargets { fps, kbps, revision, .. } = &ev {
+                                let accept = last_targets_rev.map_or(true, |prev| *revision >= prev);
+                                if accept {
+                                    last_targets_rev = Some(*revision);
+                                    if *fps > 0 {
+                                        stats.target_fps.store(*fps as u32, Relaxed);
+                                    }
+                                    if *kbps > 0 {
+                                        stats.target_kbps.store(*kbps, Relaxed);
+                                    }
+                                }
+                            }
+                            if ev_tx.send(ev).is_err() {
+                                break "receiver gone".to_string();
+                            }
+                        }
+                    }
+                    Err(e) => break format!("control connection closed: {e}"),
+                }
+            };
+            if stop.swap(true, Relaxed) {
+                return;
+            }
+            let _ = ev_tx.send(Event::Disconnected(reason));
+        })?;
+    }
+
+    {
+        let rx = UdpRx {
+            sock: udp,
+            host: host_udp,
+            token: info.token,
+            telemetry_enabled: info.telemetry,
+            telem_seq: 0,
+            frames: BTreeMap::new(),
+            next: None,
+            max_seen: 0,
+            waiting_key: false,
+            first_video_us: 0,
+            first_activity_us: 0,
+            hello_sent: false,
+            last_hello: 0,
+            last_ping: 0,
+            last_telemetry: 0,
+            last_tick: 0,
+            rtt_us: 0,
+            last_rx_us: 0,
+            alive_at_rx: 0,
+            repair_us: 0,
+            last_delivered: 0,
+            tx: frame_tx,
+            input: input.clone(),
+            stats: stats.clone(),
+            clock: clock.clone(),
+            audio: audio.clone(),
+            stop,
+            drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
+            rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
+        };
+        std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
+    }
+
+    Ok(Client { info, input, stats, audio, frames: frame_rx, events: ev_rx, closer })
+}
+
+fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
+    let mut r = Reader::new(body);
+    match ty {
+        T_CURSOR_SHAPE => {
+            let id = r.u32()?;
+            let hot_x = r.u16()?;
+            let hot_y = r.u16()?;
+            let w = r.u16()?;
+            let h = r.u16()?;
+            let bgra = r.bytes(w as usize * h as usize * 4)?.to_vec();
+            Some(Event::CursorShape { id, hot_x, hot_y, w, h, bgra })
+        }
+        T_CURSOR_SET => Some(Event::CursorSet(r.u32()?)),
+        T_BYE => Some(Event::Bye(r.u8()?)),
+        T_STREAM_TARGETS => {
+            if body.len() != 12 {
+                return None;
+            }
+            let schema = r.u8()?;
+            if schema != STREAM_TARGETS_SCHEMA {
+                return None;
+            }
+            let reason = r.u8()?;
+            let fps = r.u16()?;
+            let kbps = r.u32()?;
+            let revision = r.u32()?;
+            Some(Event::StreamTargets { reason, fps, kbps, revision })
+        }
+        T_CLIPBOARD => {
+            if r.u8()? != 0 {
+                return None;
+            }
+            Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned()))
+        }
+        _ => None,
+    }
+}
+
+/// One frame being reassembled. `count == 0` means "known missing, no packet seen yet".
+struct Asm {
+    count: u16,
+    got: u16,
+    have: Vec<bool>,
+    counted_missing: Vec<bool>,
+    whole_frame_missed: bool,
+    data: Vec<u8>,
+    last_len: usize,
+    key: bool,
+    cap: u64,
+    first_seen: u64,
+    last_nack: u64,
+    nacks: u8,
+    /// Highest fragment index received + 1 (0 = none yet).
+    hi: u16,
+    /// `hi` as of the previous tick: a hole below it is a loss, not a packet still on the wire.
+    prev_hi: u16,
+    /// Link-alive time (UdpRx::alive_now) when the frame was first known / a fragment last arrived.
+    first_alive: u64,
+    last_rx_alive: u64,
+    /// When each fragment was last NACKed, link-alive time (0 = never). `last_nack` too.
+    nacked_at: Vec<u64>,
+    /// NACKs sent per fragment: the retry interval doubles each time, at most NACK_TRIES.
+    nack_tries: Vec<u8>,
+}
+
+impl Asm {
+    fn placeholder(now: u64, alive: u64) -> Self {
+        Asm {
+            count: 0,
+            got: 0,
+            have: Vec::new(),
+            counted_missing: Vec::new(),
+            whole_frame_missed: false,
+            data: Vec::new(),
+            last_len: 0,
+            key: false,
+            cap: 0,
+            first_seen: now,
+            last_nack: 0,
+            nacks: 0,
+            hi: 0,
+            prev_hi: 0,
+            first_alive: alive,
+            last_rx_alive: 0,
+            nacked_at: Vec::new(),
+            nack_tries: Vec::new(),
+        }
+    }
+    fn init(&mut self, count: u16, stats: &Stats) {
+        self.count = count;
+        self.have = vec![false; count as usize];
+        self.counted_missing = vec![self.whole_frame_missed; count as usize];
+        self.nacked_at = vec![0; count as usize];
+        self.nack_tries = vec![0; count as usize];
+        self.data = vec![0; count as usize * MAX_PAYLOAD];
+        stats.add_pkts_expected(count as u32, self.big());
+        if self.whole_frame_missed {
+            stats.add_pkts_missing_orig(count as u32, self.big());
+        }
+    }
+    fn complete(&self) -> bool {
+        self.count > 0 && self.got == self.count
+    }
+    fn big(&self) -> bool {
+        self.count > BIG_FRAME_PKTS
+    }
+    fn count_remaining_missing(&mut self, stats: &Stats) {
+        if self.count == 0 {
+            return;
+        }
+        let mut newly = 0u32;
+        for i in 0..self.count as usize {
+            if !self.have[i] && !self.counted_missing[i] {
+                self.counted_missing[i] = true;
+                newly += 1;
+            }
+        }
+        stats.add_pkts_missing_orig(newly, self.big());
+    }
+}
+
+struct UdpRx {
+    sock: UdpSocket,
+    host: SocketAddr,
+    token: u32,
+    telemetry_enabled: bool,
+    telem_seq: u32,
+    frames: BTreeMap<u32, Asm>,
+    next: Option<u32>,
+    max_seen: u32,
+    waiting_key: bool,
+    first_video_us: u64,
+    first_activity_us: u64,
+    hello_sent: bool,
+    last_hello: u64,
+    last_ping: u64,
+    last_telemetry: u64,
+    last_tick: u64,
+    last_delivered: u32,
+    /// Smallest-recent RTT for the NACK timers (one late pong must not stretch them).
+    rtt_us: u64,
+    /// Link-alive clock: follows the wall clock while packets keep arriving, but a silence adds
+    /// at most ALIVE_GAP_US. A Mac's Wi-Fi radio leaves the AP's channel for ~90 ms every ~0.5 s
+    /// (AWDL); nothing arrives then and our NACKs wait in its queue. NACK retries and give-up
+    /// timers run on this clock, so a stall doesn't become duplicate NACKs and dropped frames.
+    last_rx_us: u64,
+    alive_at_rx: u64,
+    /// NACK -> repair delay (link-alive µs), following its recent peak: after a stall the AP
+    /// sends its backlog first, so repairs take several RTTs and retrying sooner duplicates them.
+    repair_us: u64,
+    tx: Sender<Frame>,
+    input: Arc<InputSender>,
+    stats: Arc<Stats>,
+    clock: Arc<ClockSync>,
+    audio: Arc<AudioQueue>,
+    stop: Arc<AtomicBool>,
+    /// Debug: drop this fraction of incoming video packets (UULAN_DROP=percent).
+    drop_rate: f64,
+    rng: u64,
+}
+
+const ALIVE_GAP_US: u64 = 2000;
+
+impl UdpRx {
+    fn alive_now(&self, now: u64) -> u64 {
+        if self.last_rx_us == 0 {
+            now
+        } else {
+            self.alive_at_rx + now.saturating_sub(self.last_rx_us).min(ALIVE_GAP_US)
+        }
+    }
+
+    fn note_repair(&mut self, d: u64) {
+        let d = d.min(100_000);
+        // Peak-hold with a slow decay: one quick repair must not undo a slow one.
+        self.repair_us = d.max(self.repair_us - self.repair_us / 16);
+    }
+
+    fn simulated_loss(&mut self) -> bool {
+        if self.drop_rate <= 0.0 {
+            return false;
+        }
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng % 1_000_000) as f64 / 1_000_000.0 < self.drop_rate
+    }
+
+    fn send_hello(&mut self, now: u64) {
+        self.last_hello = now;
+        let mut w = Writer::with_capacity(12);
+        w.udp_header(U_HELLO, 0, self.token).u32(self.last_delivered);
+        self.send(&w.0);
+    }
+
+    fn send_ping(&mut self, now: u64) {
+        self.last_ping = now;
+        let mut w = Writer::with_capacity(16);
+        w.udp_header(U_PING, 0, self.token).u64(now);
+        self.send(&w.0);
+    }
+
+    fn send_telemetry(&mut self, interval_ms: u16) {
+        self.telem_seq = self.telem_seq.wrapping_add(1);
+        let (mut samples, mft_queued_max, decode_queue_max) = self.stats.drain_telemetry_samples();
+        let (rtt_min_us, rtt_p95_us) = min_p95(&mut samples.rtt);
+        let (cap_to_rx_avg_us, cap_to_rx_p95_us) = avg_p95(&mut samples.cap_to_rx);
+        let (reasm_avg_us, reasm_p95_us) = avg_p95(&mut samples.reasm);
+        let (queue_avg_us, queue_p95_us) = avg_p95(&mut samples.queue);
+        let (decode_avg_us, decode_p95_us) = avg_p95(&mut samples.decode);
+        let (present_avg_us, present_p95_us) = avg_p95(&mut samples.present);
+        let (e2e_avg_us, e2e_p95_us) = avg_p95(&mut samples.e2e);
+
+        let mut flags = 0u8;
+        if self.clock.is_valid() {
+            flags |= TELEM_F_CLOCK_VALID;
+        }
+        if self.stats.flag_vsync.load(Relaxed) {
+            flags |= TELEM_F_VSYNC;
+        }
+        if self.stats.flag_tearing.load(Relaxed) {
+            flags |= TELEM_F_TEARING;
+        }
+
+        let mut w = Writer::with_capacity(8 + 112);
+        w.udp_header(U_TELEMETRY, 0, self.token)
+            .u8(TELEMETRY_SCHEMA)
+            .u8(flags)
+            .u16(interval_ms)
+            .u32(self.telem_seq)
+            .u32(self.last_delivered)
+            .u32(rtt_min_us)
+            .u32(rtt_p95_us)
+            .u32(cap_to_rx_avg_us)
+            .u32(cap_to_rx_p95_us)
+            .u32(reasm_avg_us)
+            .u32(reasm_p95_us)
+            .u32(queue_avg_us)
+            .u32(queue_p95_us)
+            .u32(decode_avg_us)
+            .u32(decode_p95_us)
+            .u32(present_avg_us)
+            .u32(present_p95_us)
+            .u32(e2e_avg_us)
+            .u32(e2e_p95_us)
+            .u32(self.stats.telem_frames_rx.load(Relaxed))
+            .u32(self.stats.telem_frames_rendered.load(Relaxed))
+            .u32(self.stats.telem_drops_net.load(Relaxed))
+            .u32(self.stats.telem_drops_decode.load(Relaxed))
+            .u32(self.stats.telem_nacks_sent.load(Relaxed))
+            .u32(self.stats.telem_keyframe_reqs.load(Relaxed))
+            .u32(self.stats.telem_pkts_expected.load(Relaxed))
+            .u32(self.stats.telem_pkts_missing_orig.load(Relaxed))
+            .u16(mft_queued_max)
+            .u16(decode_queue_max)
+            .u32(self.stats.telem_pkts_expected_big.load(Relaxed))
+            .u32(self.stats.telem_pkts_missing_big.load(Relaxed));
+        debug_assert_eq!(w.0.len(), 8 + 112);
+        self.send(&w.0);
+    }
+
+    fn run(mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+            // Little CPU work but must never be starved by decoder/renderer threads.
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        }
+
+        // Send initial Ping immediately so clock sync converges before video starts;
+        // defer U_HELLO until the consumer (renderer+decoder or headless) signals video_ready.
+        let start = now_us();
+        if self.stats.video_ready.load(Relaxed) {
+            self.hello_sent = true;
+            self.send_hello(start);
+        }
+        self.send_ping(start);
+        self.last_telemetry = start;
+        self.last_tick = start;
+
+        let mut buf = vec![0u8; 2048];
+        // Stall watchdog: the recv timeout is 2 ms, so any longer gap means this thread was
+        // blocked or not scheduled. Written to client.log with the step that was running.
+        let mut loop_end = now_us();
+        let mut stall_logs = 0u32;
+        while !self.stop.load(Relaxed) {
+            HB_UDP.store(now_us(), Relaxed);
+            let r = self.sock.recv_from(&mut buf);
+            let t_recv = now_us();
+            let mut what = "recv";
+            let mut recv_err: Option<(io::ErrorKind, Option<i32>)> = None;
+            match r {
+                Ok((n, from)) if from.ip() == self.host.ip() => {
+                    self.handle(&buf[..n]);
+                    what = "handle";
+                }
+                Ok(_) => {}
+                // Timeouts are our tick; Windows also reports ICMP port-unreachable
+                // as WSAECONNRESET on UDP sockets, which is harmless here.
+                Err(e) => {
+                    recv_err = Some((e.kind(), e.raw_os_error()));
+                }
+            }
+            let now = now_us();
+            let recv_us = t_recv.saturating_sub(loop_end);
+            let mut work_us = now.saturating_sub(t_recv);
+            if now.saturating_sub(self.last_tick) >= 1000 {
+                self.last_tick = now;
+                self.tick(now);
+                let t = now_us();
+                if t.saturating_sub(now) > work_us {
+                    work_us = t.saturating_sub(now);
+                    what = "tick";
+                }
+            }
+            loop_end = now_us();
+            if (recv_us > 50_000 || work_us > 50_000) && stall_logs < 200 {
+                stall_logs += 1;
+                crumb(&format!(
+                    "udp-rx stall: recv {} ms, {what} {} ms, err={recv_err:?}, frames pending {}, next {:?}, max_seen {}",
+                    recv_us / 1000, work_us / 1000, self.frames.len(), self.next, self.max_seen
+                ));
+            }
+        }
+    }
+
+    fn send(&self, pkt: &[u8]) {
+        let _ = self.sock.send_to(pkt, self.host);
+    }
+
+    fn handle(&mut self, p: &[u8]) {
+        let mut r = Reader::new(p);
+        let (Some(magic), Some(ty), Some(flags), Some(tok)) = (r.u16(), r.u8(), r.u8(), r.u32()) else { return };
+        if magic != MAGIC || tok != self.token {
+            return;
+        }
+        let rx_now = now_us();
+        self.alive_at_rx = self.alive_now(rx_now);
+        self.last_rx_us = rx_now;
+        match ty {
+            U_VIDEO => {
+                if self.simulated_loss() {
+                    return;
+                }
+                let (Some(fid), Some(idx), Some(count), Some(cap)) = (r.u32(), r.u16(), r.u16(), r.u64()) else { return };
+                let payload = r.rest();
+                self.on_video(fid, idx, count, flags & 1 != 0, cap, payload);
+            }
+            U_PONG => {
+                let (Some(c1), Some(h2)) = (r.u64(), r.u64()) else { return };
+                let h3 = r.u64();
+                let c4 = now_us();
+                let (rtt, offset) = if let Some(h3) = h3 {
+                    let host_proc = h3.saturating_sub(h2);
+                    let rtt = c4.saturating_sub(c1).saturating_sub(host_proc);
+                    let offset = (((h2 as i128) - (c1 as i128)) + ((h3 as i128) - (c4 as i128))) / 2;
+                    (rtt, offset as i64)
+                } else {
+                    let rtt = c4.saturating_sub(c1);
+                    let offset = (h2 as i128 - (c1 as i128 + (rtt as i128) / 2)) as i64;
+                    (rtt, offset)
+                };
+                self.clock.add(rtt, offset);
+                self.stats.record_rtt(rtt);
+                self.rtt_us = if self.rtt_us == 0 { rtt } else { rtt.min((self.rtt_us * 7 + rtt) / 8 + 200) };
+            }
+            U_AUDIO => {
+                let (Some(seq), Some(_cap), Some(rate), Some(ch), Some(frames)) = (r.u32(), r.u64(), r.u32(), r.u8(), r.u16())
+                else {
+                    return;
+                };
+                let pcm = r.rest();
+                if ch == 0 || pcm.len() != frames as usize * ch as usize * 2 {
+                    return;
+                }
+                self.audio.push(seq, rate, ch as u16, pcm);
+            }
+            U_HEARTBEAT => {
+                if let Some(last) = r.u32() {
+                    if last > 0 && self.first_activity_us == 0 {
+                        self.first_activity_us = now_us();
+                    }
+                    self.max_seen = self.max_seen.max(last);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_video(&mut self, fid: u32, idx: u16, count: u16, key: bool, cap: u64, payload: &[u8]) {
+        if count == 0 || idx >= count || payload.len() > MAX_PAYLOAD {
+            return;
+        }
+        if let Some(n) = self.next {
+            if fid < n {
+                return; // already delivered or given up
+            }
+        }
+        let now = now_us();
+        if self.first_video_us == 0 {
+            self.first_video_us = now;
+        }
+        if self.first_activity_us == 0 {
+            self.first_activity_us = now;
+        }
+        self.max_seen = self.max_seen.max(fid);
+        let alive = self.alive_now(now);
+        let a = self.frames.entry(fid).or_insert_with(|| Asm::placeholder(now, alive));
+        let mut repair = None;
+        if a.count == 0 {
+            a.init(count, &self.stats);
+            // First fragment of a frame we NACKed whole: a repair-delay sample.
+            if a.last_nack != 0 {
+                repair = Some(alive.saturating_sub(a.last_nack));
+            }
+        }
+        let i = idx as usize;
+        if a.count != count || a.have[i] {
+            return;
+        }
+        if a.nacked_at[i] != 0 {
+            repair = Some(alive.saturating_sub(a.nacked_at[i]));
+        }
+        a.have[i] = true;
+        a.got += 1;
+        a.hi = a.hi.max(idx + 1);
+        a.last_rx_alive = alive;
+        a.key = key;
+        a.cap = cap;
+        let off = i * MAX_PAYLOAD;
+        a.data[off..off + payload.len()].copy_from_slice(payload);
+        if idx == count - 1 {
+            a.last_len = payload.len();
+        }
+        self.stats.bytes.fetch_add(payload.len() as u64, Relaxed);
+        let complete = a.complete();
+        if let Some(d) = repair {
+            self.note_repair(d);
+        }
+        if complete {
+            self.try_deliver(now);
+        }
+    }
+
+    fn drop_before(&mut self, id: u32) {
+        let keep = self.frames.split_off(&id);
+        let dropped = std::mem::replace(&mut self.frames, keep);
+        for (_, mut a) in dropped {
+            a.count_remaining_missing(&self.stats);
+        }
+    }
+
+    fn try_deliver(&mut self, now: u64) {
+        loop {
+            let next = match self.next {
+                Some(n) => n,
+                None => {
+                    // Start at the newest complete keyframe.
+                    let first_key = self.frames.iter().rev().find(|(_, a)| a.complete() && a.key).map(|(id, _)| *id);
+                    match first_key {
+                        Some(id) => {
+                            self.drop_before(id);
+                            self.next = Some(id);
+                            id
+                        }
+                        None => return,
+                    }
+                }
+            };
+            if self.frames.get(&next).is_some_and(|a| a.complete()) {
+                let a = self.frames.remove(&next).unwrap();
+                self.next = Some(next.wrapping_add(1));
+                if self.waiting_key && !a.key {
+                    self.stats.record_drop_net(1);
+                    continue; // references a frame we gave up on
+                }
+                self.waiting_key = false;
+                self.deliver(next, a, now);
+                continue;
+            }
+            // Always jump to an already-complete newer keyframe even if waiting_key == false.
+            let key = self.frames.iter().rev().find(|(id, a)| **id > next && a.complete() && a.key).map(|(id, _)| *id);
+            if let Some(kid) = key {
+                let skipped = kid.saturating_sub(next) as u64;
+                self.stats.record_drop_net(skipped);
+                self.drop_before(kid);
+                self.next = Some(kid);
+                self.waiting_key = false;
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn deliver(&mut self, id: u32, a: Asm, now: u64) {
+        let len = (a.count as usize - 1) * MAX_PAYLOAD + a.last_len;
+        let mut data = a.data;
+        data.truncate(len);
+        let first_pkt_us = a.first_seen;
+        let assembled_us = now;
+        let had_nack = a.nacks > 0;
+        let capture_us = self.clock.host_to_local(a.cap);
+        self.stats.record_reasm(assembled_us.saturating_sub(first_pkt_us));
+        if let Some(c) = capture_us {
+            if !had_nack && first_pkt_us >= c {
+                self.stats.record_cap_to_rx(first_pkt_us - c);
+            }
+            if now > c {
+                self.stats.net_sum.fetch_add(now - c, Relaxed);
+                self.stats.net_n.fetch_add(1, Relaxed);
+            }
+        }
+        self.stats.record_frame_rx();
+        self.last_delivered = id;
+        let _ = self.tx.send(Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack });
+    }
+
+    fn tick(&mut self, now: u64) {
+        // With telemetry, ping often: the host judges queueing by the smallest RTT of each
+        // report, which a periodic Wi-Fi stall can't raise but a standing queue does.
+        if now.saturating_sub(self.last_ping) >= if self.telemetry_enabled { 50_000 } else { 200_000 } {
+            self.send_ping(now);
+        }
+        if !self.hello_sent {
+            if !self.stats.video_ready.load(Relaxed) {
+                return;
+            }
+            self.hello_sent = true;
+            self.last_telemetry = now;
+            self.send_hello(now);
+        } else {
+            let hello_every = if self.first_video_us == 0 { 50_000 } else { 1_000_000 };
+            if now.saturating_sub(self.last_hello) >= hello_every {
+                self.send_hello(now);
+            }
+        }
+        if self.telemetry_enabled && now.saturating_sub(self.last_telemetry) >= 500_000 {
+            let interval_ms = (now.saturating_sub(self.last_telemetry) / 1000).min(u16::MAX as u64) as u16;
+            self.last_telemetry = now;
+            self.send_telemetry(interval_ms);
+        }
+
+        match self.next {
+            Some(next) => {
+                // Frames we know exist (a newer one arrived / heartbeat) but saw nothing of.
+                if self.max_seen >= next {
+                    let end = self.max_seen.min(next.saturating_add(64));
+                    for id in next..=end {
+                        let alive = self.alive_now(now);
+                        self.frames.entry(id).or_insert_with(|| Asm::placeholder(now, alive));
+                    }
+                }
+            }
+            None => {
+                // Recover both partial startup video and static-screen startup where heartbeat
+                // reports max_seen > 0 while first_video_us is still 0.
+                let stall = if self.first_video_us != 0 {
+                    now.saturating_sub(self.first_video_us) > 200_000
+                } else {
+                    self.max_seen > 0 && now.saturating_sub(self.first_activity_us) > 50_000
+                };
+                if stall {
+                    self.input.request_keyframe_throttled();
+                }
+            }
+        }
+
+        // NACK only fragments that are really lost. A big frame is paced over several ms, so
+        // "not here yet" means lost only when (a) a later fragment of the same frame arrived at
+        // least one tick ago (a hole), (b) a later frame has started (the host sends frames in
+        // order), or (c) the frame stopped making progress. NACKing packets still on the wire
+        // doubled the traffic of every large frame and made the loss look like 50-80 %.
+        // Retries and stalls count link-alive time.
+        let alive = self.alive_now(now);
+        let rtt = self.rtt_us.max(1000);
+        let retry = (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(60_000);
+        let tail_stall = (2 * rtt).max(3000);
+        let max_seen = self.max_seen;
+        let mut nacks: Vec<(u32, Vec<u16>)> = Vec::new();
+        for (id, a) in self.frames.iter_mut() {
+            if a.complete() {
+                continue;
+            }
+            // A newer frame has started, so this one's fragments should all be here — unless it
+            // is being repaired: retransmissions are still arriving behind newer frames.
+            let newer = *id < max_seen;
+            let overtaken = newer && a.last_nack == 0;
+            if a.count == 0 {
+                // Known to exist (a later frame or the heartbeat said so) but nothing arrived.
+                if newer
+                    && now.saturating_sub(a.first_seen) >= 3000
+                    && (a.last_nack == 0 || alive.saturating_sub(a.last_nack) >= retry)
+                {
+                    a.whole_frame_missed = true;
+                    a.last_nack = alive;
+                    a.nacks = a.nacks.saturating_add(1);
+                    nacks.push((*id, Vec::new()));
+                }
+                continue;
+            }
+            let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) >= tail_stall;
+            let limit = if overtaken || stalled { a.count } else { a.prev_hi };
+            a.prev_hi = a.hi;
+            let mut missing = Vec::new();
+            let mut newly = 0u32;
+            for i in 0..limit as usize {
+                if a.have[i] {
+                    continue;
+                }
+                let t = a.nacked_at[i];
+                let tries = a.nack_tries[i];
+                // Fixed retry interval: backing off or capping tries was tested on a saturated
+                // link and only made keyframes take longer (or never) to complete.
+                if tries >= NACK_TRIES || (t != 0 && alive.saturating_sub(t) < retry) {
+                    continue;
+                }
+                a.nacked_at[i] = alive;
+                a.nack_tries[i] = tries.saturating_add(1);
+                if !a.counted_missing[i] {
+                    a.counted_missing[i] = true;
+                    newly += 1;
+                }
+                missing.push(i as u16);
+                if missing.len() >= 600 {
+                    break;
+                }
+            }
+            self.stats.add_pkts_missing_orig(newly, a.big());
+            if !missing.is_empty() {
+                a.last_nack = alive;
+                a.nacks = a.nacks.saturating_add(1);
+                nacks.push((*id, missing));
+            }
+        }
+        for (id, missing) in nacks {
+            let mut w = Writer::with_capacity(16 + missing.len() * 2);
+            w.udp_header(U_NACK, 0, self.token).u32(id).u16(missing.len() as u16);
+            for i in &missing {
+                w.u16(*i);
+            }
+            self.send(&w.0);
+            self.stats.record_nack_sent();
+        }
+
+        // Give up on the head-of-line frame only when it stops making progress (20-35 ms for
+        // P-frames, 40-60 ms for keyframes / large frames since the last fragment arrived), so
+        // a big frame that is still streaming in at a paced rate is never thrown away.
+        if let Some(next) = self.next {
+            if let Some(a) = self.frames.get(&next) {
+                let is_key_or_large = a.key || a.count > 80;
+                let base = if is_key_or_large {
+                    (4 * rtt + 30_000).clamp(40_000, 60_000)
+                } else {
+                    (3 * rtt + 15_000).clamp(20_000, 35_000)
+                };
+                // Leave room for two repair attempts when repairs are slow (after a stall), and
+                // count only time the link was alive (a radio off-channel is not a lost frame).
+                let stall_timeout = base.max(2 * retry + rtt);
+                let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) > stall_timeout;
+                let too_old = now.saturating_sub(a.first_seen) > 400_000;
+                if !a.complete() && (stalled || too_old) {
+                    if let Some(mut dropped) = self.frames.remove(&next) {
+                        dropped.count_remaining_missing(&self.stats);
+                    }
+                    self.next = Some(next.wrapping_add(1));
+                    self.waiting_key = true;
+                    self.stats.record_drop_net(1);
+                    self.input.request_keyframe_throttled();
+                    self.try_deliver(now);
+                }
+            }
+        }
+        if self.waiting_key {
+            self.input.request_keyframe_throttled();
+        }
+        while self.frames.len() > 256 {
+            if let Some((evicted_id, mut a)) = self.frames.pop_first() {
+                a.count_remaining_missing(&self.stats);
+                if self.next.is_some_and(|n| evicted_id >= n) {
+                    self.next = Some(evicted_id.wrapping_add(1));
+                    self.waiting_key = true;
+                    self.stats.record_drop_net(1);
+                }
+            }
+        }
+    }
+}

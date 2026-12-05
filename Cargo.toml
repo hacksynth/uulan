@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/ui", "client"]
+
+[patch.crates-io]
+# Precompiled HLSL so the Windows build can be cross-compiled from macOS (see UULAN.md there).
+gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

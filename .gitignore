@@ -1,0 +1,7 @@
+target/
+host/.build/
+dist/
+local/
+.DS_Store
+*.h264
+*.h265
