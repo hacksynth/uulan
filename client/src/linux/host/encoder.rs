@@ -130,11 +130,12 @@ impl Encoder {
 
     pub fn set_rate(&self, _fps: u32, kbps: u32) {
         if let Some(enc) = self.pipeline.extra {
-            let v = if self.spec.bitrate_in_bps {
-                kbps.clamp(2_000, 400_000).saturating_mul(1000)
+            let kb = if self.spec.element == "x265enc" {
+                kbps.clamp(2_000, 102_400)
             } else {
                 kbps.clamp(2_000, 400_000)
             };
+            let v = if self.spec.bitrate_in_bps { kb.saturating_mul(1000) } else { kb };
             self.pipeline.api().set_u32_prop(enc, "bitrate", v);
         }
     }

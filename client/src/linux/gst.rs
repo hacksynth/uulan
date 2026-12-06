@@ -511,15 +511,16 @@ pub fn encoder_element_desc(spec: EncoderSpec, kbps: u32) -> String {
         "nvh265enc" => format!(
             "nvh265enc name=enc preset=low-latency-hq rc-mode=cbr zerolatency=true bframes=0 gop-size=60000 bitrate={kb}"
         ),
-        "vah264enc" => format!("vah264enc name=enc rate-control=cbr bitrate={kb} key-int-max=60000 b-frames=0 target-usage=7"),
-        "vah265enc" => format!("vah265enc name=enc rate-control=cbr bitrate={kb} key-int-max=60000 b-frames=0 target-usage=7"),
+        "vah264enc" => format!("vah264enc name=enc rate-control=cbr bitrate={kb} key-int-max=1024 b-frames=0 target-usage=7"),
+        "vah265enc" => format!("vah265enc name=enc rate-control=cbr bitrate={kb} key-int-max=1024 b-frames=0 target-usage=7"),
         "vaapih264enc" => format!("vaapih264enc name=enc rate-control=cbr bitrate={kb} keyframe-period=60000 max-bframes=0"),
         "vaapih265enc" => format!("vaapih265enc name=enc rate-control=cbr bitrate={kb} keyframe-period=60000 max-bframes=0"),
         "x264enc" => format!(
             "x264enc name=enc tune=zerolatency speed-preset=ultrafast bitrate={kb} key-int-max=60000 bframes=0 threads=4"
         ),
         "x265enc" => format!(
-            "x265enc name=enc tune=zerolatency speed-preset=ultrafast bitrate={kb} key-int-max=60000 option-string=\"bframes=0:rc-lookahead=0\""
+            "x265enc name=enc tune=zerolatency speed-preset=ultrafast bitrate={} key-int-max=60000 option-string=\"bframes=0:rc-lookahead=0\"",
+            kb.min(102_400)
         ),
         "openh264enc" => format!("openh264enc name=enc bitrate={} gop-size=60000 complexity=low", kb.saturating_mul(1000)),
         other => format!("{other} name=enc"),
