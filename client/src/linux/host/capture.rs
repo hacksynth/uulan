@@ -7,7 +7,9 @@ use super::portal::PortalSession;
 use crate::linux::gst::Pipeline;
 use crate::net::now_us;
 use anyhow::{anyhow, bail, Context, Result};
+use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
+use zbus::zvariant::OwnedFd;
 use x11rb::connection::Connection;
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
@@ -203,27 +205,34 @@ impl Drop for X11Capture {
 }
 
 pub struct WaylandCapture {
-    _portal: Arc<PortalSession>,
+    // Dropped first so pipewiresrc stops before closing the PipeWire remote FD or portal session.
     pipeline: Pipeline,
+    _pw_fd: OwnedFd,
+    _portal: Arc<PortalSession>,
     width: u32,
     height: u32,
     last_frame: Option<Vec<u8>>,
+    initial_pending: bool,
 }
 
 impl WaylandCapture {
     fn new(portal: Arc<PortalSession>) -> Result<Self> {
+        let pw_fd = portal.open_pipewire_remote()?;
         let desc = format!(
             "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=1000 ! videoconvert ! video/x-raw,format=BGRx ! appsink name=sink sync=false drop=true max-buffers=1 emit-signals=false",
-            portal.pipewire_raw_fd(), portal.node_id
+            pw_fd.as_fd().as_raw_fd(),
+            portal.node_id
         );
         let pipeline = Pipeline::start(&desc, None, Some("sink"), None)
             .context("start Wayland PipeWire capture pipeline (install gst-plugin-pipewire)")?;
         let mut cap = WaylandCapture {
+            pipeline,
+            _pw_fd: pw_fd,
             width: portal.width.max(2),
             height: portal.height.max(2),
             _portal: portal,
-            pipeline,
             last_frame: None,
+            initial_pending: false,
         };
         // Pull the first frame (up to 3s) to lock onto the exact PipeWire negotiated dimensions.
         if let Some(sample) = cap.pipeline.api().pull_sample(cap.pipeline.appsink.unwrap(), 3_000_000_000) {
@@ -232,6 +241,7 @@ impl WaylandCapture {
                 cap.height = sample.height;
             }
             cap.last_frame = Some(sample.data);
+            cap.initial_pending = true;
         }
         Ok(cap)
     }
@@ -245,6 +255,7 @@ impl WaylandCapture {
                 self.height = sample.height;
             }
             self.last_frame = Some(sample.data.clone());
+            self.initial_pending = false;
             return Ok(Some(CapturedFrame {
                 data: sample.data,
                 width: self.width,
@@ -252,7 +263,8 @@ impl WaylandCapture {
                 capture_us: now_us(),
             }));
         }
-        if force {
+        if force || self.initial_pending {
+            self.initial_pending = false;
             if let Some(data) = self.last_frame.clone() {
                 return Ok(Some(CapturedFrame {
                     data,

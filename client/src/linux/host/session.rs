@@ -198,11 +198,11 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let kbps = req_kbps.clamp(2_000, server.opts.max_kbps);
     let wayland = displays::is_wayland_session();
     let portal = if wayland {
-        match PortalSession::open() {
-            Ok(p) => Some(Arc::new(p)),
+        match server.ensure_portal() {
+            Ok(p) => Some(p),
             Err(e) => {
-                log(format!("Wayland portal open failed ({e:#}); attempting X11 capture fallback"));
-                None
+                log(format!("Wayland portal unavailable ({e:#}); refusing blank XWayland fallback"));
+                return ack_error(&mut rd, 3);
             }
         }
     } else {
@@ -284,6 +284,10 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         Ok(i) => i,
         Err(e) => {
             log(format!("failed to start: {e:#}"));
+            if wayland {
+                // The cached portal session may have been revoked/closed on the desktop.
+                server.clear_portal();
+            }
             ack_error(&mut rd, 3);
             session.stop("start failed", 0);
             server.finished(&session);

@@ -16,6 +16,7 @@ mod session;
 use crate::host_net::{log, open_log_named, udp};
 use crate::proto::*;
 use anyhow::{Context, Result};
+use portal::PortalSession;
 use session::Session;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -55,9 +56,38 @@ pub struct Server {
     enabled: Arc<AtomicBool>,
     current: Mutex<Option<Arc<Session>>>,
     on_status: Mutex<Option<Box<dyn Fn(Option<String>) + Send>>>,
+    portal: Mutex<Option<Arc<PortalSession>>>,
+    portal_lock: Mutex<()>,
 }
 
 impl Server {
+    /// Returns the cached Wayland portal session, or opens one (serialized so reconnects
+    /// never spawn overlapping permission dialogs).
+    pub fn ensure_portal(&self) -> Result<Arc<PortalSession>> {
+        let _guard = self.portal_lock.lock().unwrap();
+        if let Some(p) = self.portal.lock().unwrap().as_ref() {
+            return Ok(p.clone());
+        }
+        let p = Arc::new(PortalSession::open()?);
+        *self.portal.lock().unwrap() = Some(p.clone());
+        Ok(p)
+    }
+
+    pub fn clear_portal(&self) {
+        *self.portal.lock().unwrap() = None;
+    }
+
+    pub fn prewarm_portal(self: &Arc<Self>) {
+        if !displays::is_wayland_session() {
+            return;
+        }
+        let s = self.clone();
+        let _ = std::thread::Builder::new().name("linux-portal-prewarm".into()).spawn(move || {
+            if let Err(e) = s.ensure_portal() {
+                log(format!("portal prewarm: {e:#}"));
+            }
+        });
+    }
     fn activate(&self, s: &Arc<Session>) {
         let old = self.current.lock().unwrap().replace(s.clone());
         if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, s)) {
@@ -92,10 +122,15 @@ impl Server {
         *self.on_status.lock().unwrap() = Some(f);
     }
 
-    pub fn set_enabled(&self, on: bool) {
-        self.enabled.store(on, Relaxed);
-        if !on {
+    pub fn set_enabled(self: &Arc<Self>, on: bool) {
+        let was = self.enabled.swap(on, Relaxed);
+        if on {
+            if !was {
+                self.prewarm_portal();
+            }
+        } else {
             self.disconnect();
+            self.clear_portal();
         }
         log(format!("host {}", if on { "enabled" } else { "disabled" }));
     }
@@ -123,8 +158,11 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
         enabled: enabled.clone(),
         current: Mutex::new(None),
         on_status: Mutex::new(None),
+        portal: Mutex::new(None),
+        portal_lock: Mutex::new(()),
         opts,
     });
+    server.prewarm_portal();
     let port = server.opts.port;
     if let Err(e) = start_discovery(port + 2, port, name.clone(), enabled) {
         log(format!("discovery responder: {e:#}"));
