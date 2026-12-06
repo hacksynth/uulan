@@ -17,7 +17,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use uulan_core::config::{Appearance, CodecPref, Quality, Resolution, FPS_CHOICES};
 use uulan_core::discovery::Found;
-use uulan_core::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
+use uulan_core::proto::{DisplayInfo, OS_LINUX, OS_MAC, OS_WINDOWS};
 
 type Choices = Vec<SharedString>;
 
@@ -99,6 +99,7 @@ fn os_name(os: Option<u8>) -> &'static str {
     match os {
         Some(OS_MAC) => "Mac",
         Some(OS_WINDOWS) => "Windows",
+        Some(OS_LINUX) => "Linux",
         _ => "",
     }
 }
@@ -121,10 +122,10 @@ impl MainView {
         let display = cx.new(|cx| SelectState::new(Choices::new(), None, window, cx));
 
         {
-            // Without "留在托盘", closing the main window quits (stopping the host too).
+            // Without "留在托盘" (or on platforms without a tray icon), closing the main window quits.
             let state = state.clone();
             window.on_window_should_close(cx, move |_, cx| {
-                if !state.read(cx).cfg.ui.close_to_tray {
+                if !cfg!(any(windows, target_os = "macos")) || !state.read(cx).cfg.ui.close_to_tray {
                     state.update(cx, |s, cx| s.quit(cx));
                 }
                 true
@@ -870,6 +871,8 @@ impl MainView {
             })
             .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(windows) {
                 "第一次开启时 Windows 防火墙可能会询问是否允许 uulan 访问网络，请勾选「专用网络」并允许。"
+            } else if cfg!(target_os = "linux") {
+                "对方连不上时，请确认防火墙放行 TCP 47800 与 UDP 47801–47802；X11 直接可用，Wayland 会弹出系统共享授权窗口。"
             } else {
                 "对方连不上时，检查 系统设置 › 网络 › 防火墙 是否阻止了传入连接。"
             }))
@@ -932,7 +935,7 @@ impl MainView {
                         .child(toggle(
                             "swap",
                             "Ctrl 与 Command 互换",
-                            "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control",
+                            "控制 Mac 时，Ctrl+C/V/Z 变成 Command+C/V/Z；Win / Super 键变成 Control",
                             st.swap_ctrl_cmd,
                             |c, v| c.settings.swap_ctrl_cmd = v,
                             false,
@@ -1058,7 +1061,17 @@ impl MainView {
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("协议 v{}  ·  {}", uulan_core::proto::VERSION, if cfg!(target_os = "macos") { "macOS" } else { "Windows" })),
+                                .child(format!(
+                                    "协议 v{}  ·  {}",
+                                    uulan_core::proto::VERSION,
+                                    if cfg!(target_os = "macos") {
+                                        "macOS"
+                                    } else if cfg!(target_os = "linux") {
+                                        "Linux"
+                                    } else {
+                                        "Windows"
+                                    }
+                                )),
                         ),
                 ),
             )

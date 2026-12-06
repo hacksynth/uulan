@@ -320,6 +320,7 @@ impl Udp {
 }
 
 fn raise_priority() {
+    #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);

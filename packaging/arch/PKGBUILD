@@ -1,0 +1,54 @@
+# Maintainer: uulan contributors
+pkgname=uulan
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Low-latency LAN remote desktop for Windows, macOS, and Linux"
+arch=('x86_64')
+url="https://github.com/jizizr/uulan"
+license=('MIT')
+depends=(
+  'fontconfig'
+  'gst-plugins-bad'
+  'gst-plugins-base'
+  'gst-plugins-good'
+  'gstreamer'
+  'libpulse'
+  'libx11'
+  'libxcb'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'vulkan-icd-loader'
+  'wayland'
+)
+optdepends=(
+  'gst-libav: FFmpeg software H.264/HEVC decoder fallback'
+  'gst-plugins-ugly: x264 software H.264 encoder fallback'
+  'gst-plugin-va: VA-API hardware H.264/HEVC acceleration'
+  'gst-plugin-pipewire: Wayland screen capture via PipeWire'
+  'wl-clipboard: Wayland clipboard synchronization'
+)
+makedepends=(
+  'cargo'
+  'pkgconf'
+  'vulkan-headers'
+)
+options=('!lto' '!debug')
+
+# This PKGBUILD is invoked from the repository root via tools/package-arch.sh
+# (which sets UULAN_SRC_DIR to the workspace checkout).
+build() {
+  local src="${UULAN_SRC_DIR:-$startdir/../..}"
+  cd "$src"
+  cargo build --release -p uulan
+  cargo run --release -p uulan-ui --features icon-export --bin app-icon -- "$srcdir/icons"
+}
+
+package() {
+  local src="${UULAN_SRC_DIR:-$startdir/../..}"
+  install -Dm755 "$src/target/release/uulan" "$pkgdir/usr/bin/uulan"
+  install -Dm644 "$src/packaging/linux/uulan.desktop" "$pkgdir/usr/share/applications/uulan.desktop"
+  install -Dm644 "$srcdir/icons/icon_128x128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/uulan.png"
+  install -Dm644 "$srcdir/icons/icon_256x256.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/uulan.png"
+  install -Dm644 "$srcdir/icons/icon_512x512.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/uulan.png"
+  install -Dm644 "$src/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

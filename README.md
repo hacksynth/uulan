@@ -1,6 +1,6 @@
 # uulan
 
-局域网里用的远程桌面，Windows 和 macOS 可以互相控制。只做局域网直连，不经过服务器，
+局域网里用的远程桌面，Windows、macOS 和 Linux 可以互相控制。只做局域网直连，不经过服务器，
 目标是把延迟压到感觉不出隔了一层：写代码、看视频、玩游戏都能用。
 
 ## 优势
@@ -22,7 +22,7 @@
 
 | 功能 | 说明 |
 |---|---|
-| 方向 | Windows ↔ macOS 互控，同一个程序里既是控制端也是被控端 |
+| 方向 | Windows ↔ macOS ↔ Linux 互控，同一个程序里既是控制端也是被控端 |
 | 发现 | UDP 广播列出局域网里的设备；可以记住密码，一键连接 |
 | 分辨率 | 原生、4K、1944p、1800p、2K、1080p、720p。按被控端屏幕比例适配，不放大；窗口模式下流的尺寸跟着窗口走 |
 | 帧率 | 30 / 60 / 90 / 120 / 144，命令行可以给任意值 |
@@ -52,7 +52,7 @@
 
 - `crates/core`：协议、设置、设备发现、控制端的网络会话（Rust，两端共用）。
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
-- `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
+- `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`；Linux 的控制端与被控端在 `client/src/linux`（共用 `client/src/host_net` 的 UDP 节奏与码控逻辑）。
 - `host`：Mac 的被控端和控制端（Swift），编成静态库，由 `client/build.rs` 链进同一个程序。
 - `third_party/gpui-pre-windows`：改过的 GPUI Windows 后端，着色器预编译好，这样能从 Mac 交叉编译。
 
@@ -212,6 +212,10 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
   或者在终端里执行 `xattr -dr com.apple.quarantine /Applications/uulan.app`。
 - `uulan-windows-x64.exe`：Windows 10 / 11 x64，单文件，放哪儿都行。没有代码签名，SmartScreen 提示时点
   「更多信息 → 仍要运行」。
+- `uulan-linux-x86_64.AppImage`：通用 Linux x86_64 AppImage（`chmod +x` 后直接运行）。
+- `uulan-<版本>-1-x86_64.pkg.tar.zst`：Arch Linux 安装包，执行 `sudo pacman -U uulan-*.pkg.tar.zst` 安装。
+  Linux 端运行时按需加载 GStreamer（VA-API / NVENC / NVDEC / 软件编解码）与 PulseAudio / PipeWire-Pulse；
+  X11 下直接采集与注入键鼠，Wayland 下通过 `xdg-desktop-portal` 与 PipeWire 授权共享。
 
 ### 被控端
 
@@ -303,14 +307,24 @@ PATH=$PWD/tools/cross:$PATH cargo zigbuild --release --target x86_64-pc-windows-
 的调用转给 `zig rc`；GPUI 的 Windows 着色器已经预编译在 `third_party/gpui-pre-windows` 里，升级 GPUI 时用
 `tools/cross` 里的脚本重新生成，见 [tools/cross/README.md](tools/cross/README.md)。
 
+### Linux
+
+```bash
+# 打包通用 AppImage（产出 dist/uulan-linux-x86_64.AppImage）
+tools/package-appimage.sh
+
+# 在 Arch Linux 上构建 pacman 安装包（产出 dist/uulan-*.pkg.tar.zst）
+tools/package-arch.sh
+```
+
 ### 测试和 CI
 
 ```bash
 cargo test --workspace
 ```
 
-`.github/workflows/build.yml` 在每次推送和 PR 时跑测试，打包 Mac 版，交叉编译 Windows 版；
-推送 `v*` 标签（要和 `client/Cargo.toml` 里的版本一致）时把两个包发布到 Releases。
+`.github/workflows/build.yml` 在每次推送和 PR 时跑测试，打包 Mac 版、交叉编译 Windows 版，并构建 Linux AppImage 与 Arch Linux 安装包；
+推送 `v*` 标签（要和 `client/Cargo.toml` 里的版本一致）时把各平台产物发布到 Releases。
 
 ## 限制和已知问题
 

@@ -70,6 +70,7 @@ enum P {
     /// HelloAck / discovery trailer: the host's OS.
     static let osMac: UInt8 = 0
     static let osWindows: UInt8 = 1
+    static let osLinux: UInt8 = 2
 
     /// TCP message length cap.
     static let maxMessage = 1 << 20

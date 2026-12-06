@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=uulan
+GenericName=Remote Desktop
+Comment=Low-latency LAN remote desktop for Windows, macOS, and Linux
+Exec=uulan
+Icon=uulan
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=uulan

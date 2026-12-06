@@ -5,7 +5,7 @@
 
 use crate::config::{CodecPref, Quality, Resolution, Settings, FPS_CHOICES};
 use crate::net::SessionInfo;
-use crate::proto::{DisplayInfo, OS_MAC, OS_WINDOWS};
+use crate::proto::{DisplayInfo, OS_LINUX, OS_MAC, OS_WINDOWS};
 use serde_json::{json, Value};
 
 /// Which viewer draws the UI: labels and shortcut texts differ a little.
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 pub enum Viewer {
     Windows,
     Mac,
+    Linux,
 }
 
 impl Viewer {
@@ -20,6 +21,7 @@ impl Viewer {
         match self {
             Viewer::Windows => OS_WINDOWS,
             Viewer::Mac => OS_MAC,
+            Viewer::Linux => OS_LINUX,
         }
     }
 }
@@ -136,7 +138,7 @@ pub fn hotkey(letter: char) -> Option<Action> {
 
 fn hotkey_text(viewer: Viewer, k: char) -> String {
     match viewer {
-        Viewer::Windows => format!("Ctrl+Alt+Shift+{k}"),
+        Viewer::Windows | Viewer::Linux => format!("Ctrl+Alt+Shift+{k}"),
         Viewer::Mac => format!("⌃⌥⇧{k}"),
     }
 }
@@ -186,11 +188,22 @@ const WINDOWS_COMBOS: &[Combo] = &[
     Combo { label: "切换输入法", keys: "Win+Space", scancodes: &[WIN, SPACE] },
 ];
 
+const LINUX_COMBOS: &[Combo] = &[
+    Combo { label: "活动概览 / 应用菜单", keys: "Super", scancodes: &[WIN] },
+    Combo { label: "切换窗口", keys: "Alt+Tab", scancodes: &[ALT, TAB] },
+    Combo { label: "打开终端", keys: "Ctrl+Alt+T", scancodes: &[CTRL, ALT, 0x14] },
+    Combo { label: "显示桌面", keys: "Super+D", scancodes: &[WIN, 0x20] },
+    Combo { label: "关闭窗口", keys: "Alt+F4", scancodes: &[ALT, 0x3E] },
+    Combo { label: "锁定屏幕", keys: "Ctrl+Alt+L", scancodes: &[CTRL, ALT, 0x26] },
+    Combo { label: "运行命令", keys: "Alt+F2", scancodes: &[ALT, 0x3C] },
+    Combo { label: "切换输入法", keys: "Super+Space", scancodes: &[WIN, SPACE] },
+];
+
 pub fn combos(host_os: u8) -> &'static [Combo] {
-    if host_os == OS_WINDOWS {
-        WINDOWS_COMBOS
-    } else {
-        MAC_COMBOS
+    match host_os {
+        OS_WINDOWS => WINDOWS_COMBOS,
+        OS_LINUX => LINUX_COMBOS,
+        _ => MAC_COMBOS,
     }
 }
 
@@ -258,14 +271,14 @@ pub struct State<'a> {
 }
 
 impl State<'_> {
-    /// Ctrl⇄Command only means something between a Mac and a Windows machine.
+    /// Ctrl⇄Command only means something between a Mac and a non-Mac (Windows/Linux) machine.
     fn swap_applies(&self) -> bool {
-        self.stream.is_some_and(|s| s.host_os != self.viewer.os())
+        self.stream.is_some_and(|s| (s.host_os == OS_MAC) != (self.viewer.os() == OS_MAC))
     }
 
     fn swap_label(&self) -> &'static str {
         match self.viewer {
-            Viewer::Windows => "Ctrl 与 Command 互换",
+            Viewer::Windows | Viewer::Linux => "Ctrl 与 Command 互换",
             Viewer::Mac => "⌘ 与 Control 互换",
         }
     }
@@ -378,6 +391,7 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
                 let note = match st.viewer {
                     Viewer::Windows => "（显卡不支持 HEVC 解码）",
                     Viewer::Mac => "（这台 Mac 不能硬件解码）",
+                    Viewer::Linux => "（未找到 HEVC 解码器）",
                 };
                 Entry::cmd(format!("{}{note}", c.label()), Cmd::Codec(*c), s.codec == *c).disabled()
             } else {
@@ -391,7 +405,7 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
 fn combo_items(st: &State, out: &mut Vec<Entry>) {
     let mac_host = st.host_os() == OS_MAC;
     for (k, c) in combos(st.host_os()).iter().enumerate() {
-        let keys = if mac_host && st.viewer == Viewer::Windows { mac_keys_for_windows(c.keys) } else { c.keys.to_string() };
+        let keys = if mac_host && st.viewer != Viewer::Mac { mac_keys_for_windows(c.keys) } else { c.keys.to_string() };
         out.push(Entry::Item { label: c.label.into(), cmd: Some(Cmd::Combo(k)), checked: false, enabled: true, keys: Some(keys) });
     }
 }
@@ -405,7 +419,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             stream_items(st, &mut out);
             out.push(Entry::Separator);
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
-            if v == Viewer::Windows {
+            if v != Viewer::Mac {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
             }
             out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
@@ -443,7 +457,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             if st.swap_applies() {
                 out.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
             }
-            if v == Viewer::Windows {
+            if v != Viewer::Mac {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
             }
             out.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
@@ -734,6 +748,7 @@ mod tests {
         for k in [MenuKind::Full, MenuKind::Quality, MenuKind::Keys] {
             ids(&menu(k, &state(Viewer::Mac, &s, Some(&st))), &mut all);
             ids(&menu(k, &state(Viewer::Windows, &s, Some(&st))), &mut all);
+            ids(&menu(k, &state(Viewer::Linux, &s, Some(&st))), &mut all);
         }
         assert!(all.len() > 40);
         for id in all {
@@ -755,9 +770,13 @@ mod tests {
         assert_eq!(first(keys(Viewer::Windows, &mac)), ("强制退出应用".into(), "Cmd+Option+Esc".into()));
         assert_eq!(first(keys(Viewer::Mac, &mac)), ("强制退出应用".into(), "⌘⌥Esc".into()));
         assert_eq!(first(keys(Viewer::Mac, &win)), ("开始菜单".into(), "Win".into()));
-        // Mac -> Mac: nothing to swap.
+        // Mac -> Mac and Linux -> Windows: nothing to swap.
+        let linux = stream(OS_LINUX, 1);
         assert!(!keys(Viewer::Mac, &mac).iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::SwapCtrlCmd), .. })));
+        assert!(!keys(Viewer::Linux, &win).iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::SwapCtrlCmd), .. })));
+        assert!(keys(Viewer::Linux, &mac).iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::SwapCtrlCmd), .. })));
         assert!(keys(Viewer::Windows, &mac).iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::SwapCtrlCmd), .. })));
+        assert_eq!(first(keys(Viewer::Windows, &linux)), ("活动概览 / 应用菜单".into(), "Super".into()));
     }
 
     #[test]

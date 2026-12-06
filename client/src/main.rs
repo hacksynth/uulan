@@ -1,6 +1,7 @@
-//! uulan for Windows and macOS: the shared GPUI main window (devices, this computer,
+//! uulan for Windows, macOS and Linux: the shared GPUI main window (devices, this computer,
 //! settings), and per platform the viewer window and the host (Windows: D3D11 viewer and the
-//! Rust host in win/ and host/; macOS: the Swift host and viewer in ../host, see mac/).
+//! Rust host in win/ and host/; macOS: the Swift host and viewer in ../host, see mac/;
+//! Linux: X11/Wayland host and viewer in linux/).
 //!
 //! Without arguments it opens the main window. With a host argument it opens the main window
 //! and connects right away; with --headless it only receives and measures.
@@ -12,17 +13,23 @@
 mod host;
 #[cfg(windows)]
 mod host_backend;
+#[cfg(any(windows, target_os = "linux"))]
+mod host_net;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
 mod win;
 
 use uulan_core::{config, discovery, headless, net, proto, session};
+#[cfg(target_os = "linux")]
+use uulan_core::session_ui;
 
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
 use session::{SessionCtl, SessionEnd, SessionRequest};
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 use std::sync::Arc;
 
 const USAGE: &str = "\
@@ -52,14 +59,14 @@ usage: uulan                      open the main window
   --discover          list uulan hosts on the LAN and exit
 
        uulan --host --password PW [--port N]
-                      share this PC's screen (Windows host)
+                      share this computer's screen (Windows / Linux host)
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
                       decode an HEVC file with Media Foundation and with the built-in
                       D3D11VA decoder, compare the pictures and the decode times
 
-hotkeys in the viewer (Windows): Ctrl+Alt+Shift + F fullscreen, G game mode,
+hotkeys in the viewer (Windows / Linux): Ctrl+Alt+Shift + F fullscreen, G game mode,
   O menu, T toolbar, S stats, M minimize, Q disconnect
 ";
 
@@ -80,7 +87,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut display = None;
     let (mut w, mut h) = (None, None);
     let mut bitrate = None;
-    let mut headless = !cfg!(any(windows, target_os = "macos"));
+    let mut headless = !cfg!(any(windows, target_os = "macos", target_os = "linux"));
     let mut dump = None;
     let mut seconds = None;
     while let Some(a) = it.next() {
@@ -193,7 +200,9 @@ pub fn hevc_available() -> bool {
     return win::hevc_available();
     #[cfg(target_os = "macos")]
     return mac::hevc_available();
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    return linux::hevc_available();
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     return true;
 }
 
@@ -211,9 +220,12 @@ fn main() {
     if !args.is_empty() {
         win::attach_console();
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if args.first().is_some_and(|a| a == "--host-probe") {
+        #[cfg(windows)]
         host::probe();
+        #[cfg(target_os = "linux")]
+        linux::host::probe();
         return;
     }
     #[cfg(windows)]
@@ -230,7 +242,7 @@ fn main() {
         }
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if args.first().is_some_and(|a| a == "--host") {
         if let Err(e) = run_host(&args[1..]) {
             fail(&format!("{e:#}"));
@@ -266,7 +278,13 @@ fn platform() -> uulan_ui::Platform {
 }
 
 /// What the shared UI needs from this platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn platform() -> uulan_ui::Platform {
+    linux::platform()
+}
+
+/// What the shared UI needs from this platform.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn platform() -> uulan_ui::Platform {
     #[cfg(windows)]
     let host: Option<Arc<dyn uulan_ui::HostBackend>> = Some(Arc::new(host_backend::WinHost::default()));
@@ -282,6 +300,7 @@ fn platform() -> uulan_ui::Platform {
     }
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn run_session(req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     #[cfg(windows)]
     return win::run_session(req, ctl);
@@ -289,9 +308,12 @@ fn run_session(req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     return headless::run_session(req, ctl);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn run_host(args: &[String]) -> Result<()> {
+    #[cfg(windows)]
     let mut o = host::HostOptions::default();
+    #[cfg(target_os = "linux")]
+    let mut o = linux::host::HostOptions::default();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
@@ -306,7 +328,10 @@ fn run_host(args: &[String]) -> Result<()> {
     if o.password.is_empty() {
         bail!("--host needs --password");
     }
-    host::run(o)
+    #[cfg(windows)]
+    return host::run(o);
+    #[cfg(target_os = "linux")]
+    return linux::host::run(o);
 }
 
 fn fail(msg: &str) -> ! {

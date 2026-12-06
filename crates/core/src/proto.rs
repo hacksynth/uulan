@@ -64,6 +64,7 @@ pub const DEFAULT_PORT: u16 = 47800;
 /// replies (absent = macOS, from hosts that predate it).
 pub const OS_MAC: u8 = 0;
 pub const OS_WINDOWS: u8 = 1;
+pub const OS_LINUX: u8 = 2;
 
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);

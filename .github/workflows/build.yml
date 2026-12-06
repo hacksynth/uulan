@@ -75,10 +75,97 @@ jobs:
           path: uulan-windows-x64.exe
           if-no-files-found: error
 
+  linux-appimage:
+    name: Linux AppImage + tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-appimage
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-shm0-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-shape0-dev \
+            libxcb-render0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libssl-dev \
+            file
+
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: Package AppImage
+        run: tools/package-appimage.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-linux-x86_64-appimage
+          path: dist/uulan-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  linux-arch:
+    name: Arch Linux package (.pkg.tar.zst)
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git \
+            rust \
+            pkgconf \
+            fontconfig \
+            freetype2 \
+            libx11 \
+            libxcb \
+            libxkbcommon \
+            libxkbcommon-x11 \
+            wayland \
+            vulkan-headers \
+            vulkan-icd-loader \
+            alsa-lib \
+            openssl \
+            sudo
+
+      - uses: actions/checkout@v4
+
+      - name: Create non-root builder and fix permissions
+        run: |
+          useradd -m -G wheel builder
+          echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Test and package Arch Linux pkg
+        run: |
+          su - builder -c "cd '$GITHUB_WORKSPACE' && cargo test --workspace --release && tools/package-arch.sh"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-archlinux-x86_64
+          path: dist/uulan-*.pkg.tar.zst
+          if-no-files-found: error
+
   release:
     name: GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows]
+    needs: [macos, windows, linux-appimage, linux-arch]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -103,6 +190,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd assets
-          sha256sum uulan-macos-arm64.zip uulan-windows-x64.exe > SHA256SUMS
+          shopt -s nullglob
+          files=(uulan-macos-arm64.zip uulan-windows-x64.exe uulan-linux-x86_64.AppImage uulan-*.pkg.tar.zst)
+          sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --generate-notes uulan-macos-arm64.zip uulan-windows-x64.exe SHA256SUMS
+            --generate-notes "${files[@]}" SHA256SUMS

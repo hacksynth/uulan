@@ -4,7 +4,6 @@
 //! Desktop Duplication -> D3D11 video processor (NV12) -> hardware MFT encoder -> paced UDP,
 //! with SendInput for keyboard/mouse, WASAPI loopback for sound and clipboard sync.
 
-mod adapt;
 mod audio;
 mod capture;
 mod clipboard;
@@ -13,12 +12,13 @@ mod displays;
 mod encoder;
 mod input;
 mod session;
-mod udp;
+
+use crate::host_net::{adapt, udp};
+pub use crate::host_net::log;
 
 use crate::proto::*;
 use anyhow::{Context, Result};
 use session::Session;
-use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -36,30 +36,12 @@ impl Default for HostOptions {
     }
 }
 
-static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
-
-pub fn log(msg: impl AsRef<str>) {
-    let line = format!("[{:10.3}] {}", crate::net::now_us() as f64 / 1e6, msg.as_ref());
-    eprintln!("{line}");
-    if let Ok(mut g) = LOG.lock() {
-        if let Some(f) = g.as_mut() {
-            let _ = writeln!(f, "{line}");
-        }
-    }
-}
-
 fn open_log() {
-    open_log_named("host.log");
+    crate::host_net::open_log_named("host.log");
 }
 
 fn open_log_named(name: &str) {
-    if let Ok(dir) = std::env::var("APPDATA") {
-        let dir = std::path::Path::new(&dir).join("uulan");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(f) = std::fs::File::create(dir.join(name)) {
-            *LOG.lock().unwrap() = Some(f);
-        }
-    }
+    crate::host_net::open_log_named(name);
 }
 
 pub struct Server {

@@ -120,12 +120,37 @@ fn local_nets() -> Vec<LocalNet> {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
-            let kind = kinds.and_then(|k| k.iter().find(|(n, _)| *n == name)).map(|(_, k)| *k).unwrap_or(0);
+            let kind = kinds
+                .and_then(|k| k.iter().find(|(n, _)| *n == name))
+                .map(|(_, k)| *k)
+                .unwrap_or_else(|| linux_iface_kind(&name));
             out.push(LocalNet { ip, mask, kind: kind_name(kind) });
         }
         libc::freeifaddrs(ifap);
     }
     out
+}
+
+#[cfg(target_os = "linux")]
+fn linux_iface_kind(name: &str) -> u8 {
+    let base = std::path::Path::new("/sys/class/net").join(name);
+    if base.join("wireless").exists() || base.join("phy80211").exists() {
+        return 2; // Wi-Fi
+    }
+    // ARPHRD_ETHER = 1; exclude virtual bridges/veth/docker/tailscale when possible.
+    if base.join("device").exists() {
+        if let Ok(t) = std::fs::read_to_string(base.join("type")) {
+            if t.trim() == "1" {
+                return 1; // wired Ethernet
+            }
+        }
+    }
+    0
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn linux_iface_kind(_name: &str) -> u8 {
+    0
 }
 
 #[cfg(not(any(windows, unix)))]
