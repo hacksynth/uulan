@@ -4,14 +4,14 @@
 
 use std::collections::HashMap;
 use x11rb::connection::Connection;
-use x11rb::protocol::render::{self, ConnectionExt as _, CreatePictureAux, PictFormat, PictType};
+use x11rb::protocol::render::{ConnectionExt as _, CreatePictureAux, PictType, Pictformat};
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ConnectionExt as _, CreateGCAux, Cursor, ImageFormat, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
 pub struct CursorManager {
-    argb32: Option<PictFormat>,
+    argb32: Option<Pictformat>,
     cache: HashMap<u32, Cursor>,
     blank: Option<Cursor>,
     current: Option<Cursor>,
@@ -108,7 +108,7 @@ impl CursorManager {
     }
 }
 
-fn find_argb32_format(conn: &RustConnection) -> Option<PictFormat> {
+fn find_argb32_format(conn: &RustConnection) -> Option<Pictformat> {
     let reply = conn.render_query_pict_formats().ok()?.reply().ok()?;
     for f in reply.formats {
         if f.type_ == PictType::DIRECT
@@ -125,6 +125,5 @@ fn find_argb32_format(conn: &RustConnection) -> Option<PictFormat> {
             return Some(f.id);
         }
     }
-    let _ = render::PictStandard::ARGB32;
     None
 }

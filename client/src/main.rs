@@ -28,7 +28,9 @@ use uulan_core::session_ui;
 
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
-use session::{SessionCtl, SessionEnd, SessionRequest};
+use session::{SessionCtl, SessionRequest};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+use session::SessionEnd;
 #[cfg(windows)]
 use std::sync::Arc;
 

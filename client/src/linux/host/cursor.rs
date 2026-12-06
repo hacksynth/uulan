@@ -14,7 +14,7 @@ where
     let Ok((conn, _)) = x11rb::connect(None) else {
         return;
     };
-    if conn.xfixes_query_version(4, 0).and_then(|c| c.reply().map_err(Into::into)).is_err() {
+    if conn.xfixes_query_version(4, 0).ok().and_then(|c| c.reply().ok()).is_none() {
         return;
     }
 

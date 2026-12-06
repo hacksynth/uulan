@@ -60,7 +60,7 @@ impl ShmFb {
             unsafe { libc::shmdt(ptr); }
             return None;
         };
-        if conn.shm_attach(seg, shmid as u32, false).and_then(|c| c.check().map_err(Into::into)).is_err() {
+        if conn.shm_attach(seg, shmid as u32, false).ok().and_then(|c| c.check().ok()).is_none() {
             unsafe { libc::shmdt(ptr); }
             return None;
         }

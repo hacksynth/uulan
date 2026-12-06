@@ -8,7 +8,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::HashMap;
-use std::os::fd::{IntoRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 use zbus::blocking::{Connection, Proxy};
@@ -62,13 +62,16 @@ pub struct PortalSession {
     conn: Mutex<Connection>,
     session_path: OwnedObjectPath,
     pub node_id: u32,
-    pub pipewire_fd: RawFd,
+    pipewire_fd: OwnedFd,
     pub width: u32,
     pub height: u32,
     pub has_input: bool,
 }
 
 impl PortalSession {
+    pub fn pipewire_raw_fd(&self) -> RawFd {
+        self.pipewire_fd.as_fd().as_raw_fd()
+    }
     /// Opens a Wayland portal session (tries combined RemoteDesktop + ScreenCast first so
     /// input works natively, and falls back to ScreenCast-only on wlroots compositors).
     pub fn open() -> Result<Self> {
@@ -153,10 +156,9 @@ impl PortalSession {
 
         // 5. OpenPipeWireRemote
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
-        let fd: OwnedFd = screencast
+        let pipewire_fd: OwnedFd = screencast
             .call("OpenPipeWireRemote", &(session_path.as_ref(), empty))
             .context("OpenPipeWireRemote")?;
-        let pipewire_fd = fd.into_raw_fd();
 
         Ok(PortalSession {
             conn: Mutex::new(conn),
@@ -236,12 +238,6 @@ impl Drop for PortalSession {
             if let Ok(proxy) = Proxy::new(&conn, PORTAL_DEST, path, IFACE_SESSION) {
                 let _: std::result::Result<(), _> = proxy.call("Close", &());
             }
-        }
-        if self.pipewire_fd >= 0 {
-            unsafe {
-                libc::close(self.pipewire_fd);
-            }
-            self.pipewire_fd = -1;
         }
     }
 }

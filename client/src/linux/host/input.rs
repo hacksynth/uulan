@@ -180,7 +180,7 @@ impl Injector {
         match &self.backend {
             Backend::X11(m) => {
                 if let Ok(x11) = m.lock() {
-                    let mut click = |btn: u8, count: i32| {
+                    let click = |btn: u8, count: i32| {
                         for _ in 0..count.abs().min(20) {
                             let _ = x11.conn.xtest_fake_input(BUTTON_PRESS_EVENT, btn, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0);
                             let _ = x11.conn.xtest_fake_input(BUTTON_RELEASE_EVENT, btn, x11rb::CURRENT_TIME, x11rb::NONE, 0, 0, 0);

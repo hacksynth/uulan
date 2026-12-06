@@ -94,7 +94,11 @@ impl ShmSegment {
             bail!("shmat failed");
         }
         let seg = conn.generate_id()?;
-        if let Err(e) = conn.shm_attach(seg, shmid as u32, false).and_then(|c| c.check().map_err(Into::into)) {
+        let attach_res = match conn.shm_attach(seg, shmid as u32, false) {
+            Ok(c) => c.check().map_err(|e| anyhow!("{e}")),
+            Err(e) => Err(anyhow!("{e}")),
+        };
+        if let Err(e) = attach_res {
             unsafe {
                 libc::shmdt(ptr);
             }
@@ -210,7 +214,7 @@ impl WaylandCapture {
     fn new(portal: Arc<PortalSession>) -> Result<Self> {
         let desc = format!(
             "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=1000 ! videoconvert ! video/x-raw,format=BGRx ! appsink name=sink sync=false drop=true max-buffers=1 emit-signals=false",
-            portal.pipewire_fd, portal.node_id
+            portal.pipewire_raw_fd(), portal.node_id
         );
         let pipeline = Pipeline::start(&desc, None, Some("sink"), None)
             .context("start Wayland PipeWire capture pipeline (install gst-plugin-pipewire)")?;
