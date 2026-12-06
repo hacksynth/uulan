@@ -430,44 +430,75 @@ fn video_main(
         let udp = udp.clone();
         Arc::new(move |e: Encoded| udp.send_frame(e.data, e.key, e.capture_us, e.id, token))
     };
+
     let t0 = Instant::now();
-    let mut cap = match Capture::new(&display, portal) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = init_tx.send(Err(e));
-            return;
+    let (mut cap, native) = if let Some(p) = &portal {
+        let native = (display.width().max(p.width).max(2), display.height().max(p.height).max(2));
+        (None, native)
+    } else {
+        match Capture::new(&display, None) {
+            Ok(c) => {
+                let n = c.native();
+                (Some(c), n)
+            }
+            Err(e) => {
+                let _ = init_tx.send(Err(e));
+                return;
+            }
         }
     };
     let cap_ms = t0.elapsed().as_millis();
-    let native = cap.native();
     let base = fit(native, req);
     let vp = *ctl.viewport.lock().unwrap();
     let size = if vp.is_some() { window_size(native, base, vp) } else { base };
     let (fps, kbps) = (ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed));
     let t1 = Instant::now();
-    let enc = match Encoder::new(
-        native.0,
-        native.1,
-        size.0,
-        size.1,
-        fps,
-        effective_kbps(kbps, base, size),
-        hevc,
-        next_id.clone(),
-        out.clone(),
-        ctl.enc_stats.clone(),
-    ) {
+    let enc_res = if let Some(p) = &portal {
+        Encoder::new_wayland_direct(
+            p.clone(),
+            size.0,
+            size.1,
+            fps,
+            effective_kbps(kbps, base, size),
+            hevc,
+            next_id.clone(),
+            out.clone(),
+            ctl.enc_stats.clone(),
+        )
+    } else {
+        Encoder::new(
+            native.0,
+            native.1,
+            size.0,
+            size.1,
+            fps,
+            effective_kbps(kbps, base, size),
+            hevc,
+            next_id.clone(),
+            out.clone(),
+            ctl.enc_stats.clone(),
+        )
+    };
+    let enc = match enc_res {
         Ok(e) => e,
         Err(e) => {
             let _ = init_tx.send(Err(e));
             return;
         }
     };
+    let backend = if portal.is_some() {
+        if enc.zero_copy {
+            "Wayland PipeWire GPU zero-copy"
+        } else {
+            "Wayland PipeWire direct"
+        }
+    } else {
+        cap.as_ref().map_or("X11", |c| c.backend_name())
+    };
     log(format!(
-        "pipeline ready: waited {} ms, capture {} ms ({}), encoder {} ms ({})",
+        "pipeline ready: waited {} ms, capture {} ms ({backend}), encoder {} ms ({})",
         waited.as_millis(),
         cap_ms,
-        cap.backend_name(),
         t1.elapsed().as_millis(),
         enc.name
     ));
@@ -475,11 +506,11 @@ fn video_main(
         size,
         hevc: enc.hevc,
         encoder: enc.name.clone(),
-        backend: cap.backend_name(),
+        backend,
     }));
     ctl.cursor_scale.store((size.0 as f32 / native.0.max(1) as f32).to_bits(), Relaxed);
     let mut enc = Some(enc);
-    if let Err(e) = video_loop(&ctl, &udp, &mut cap, &mut enc, base, size, &next_id, &out, token) {
+    if let Err(e) = video_loop(&ctl, &udp, &mut cap, portal.as_ref(), native, &mut enc, base, size, &next_id, &out, token) {
         log(format!("video pipeline stopped: {e:#}"));
         ctl.fail(format!("video pipeline: {e}"));
     }
@@ -491,7 +522,9 @@ fn video_main(
 fn video_loop(
     ctl: &Ctl,
     udp: &Udp,
-    cap: &mut Capture,
+    cap: &mut Option<Capture>,
+    portal: Option<&Arc<PortalSession>>,
+    native: (u32, u32),
     enc_slot: &mut Option<Encoder>,
     base: (u32, u32),
     start: (u32, u32),
@@ -510,7 +543,6 @@ fn video_loop(
 
     while !ctl.stop.load(Relaxed) {
         let hevc = enc_slot.as_ref().is_some_and(|e| e.hevc);
-        let native = cap.native();
 
         if ctl.viewport_changed.load(Relaxed) && last_resize.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             ctl.viewport_changed.store(false, Relaxed);
@@ -522,18 +554,32 @@ fn video_loop(
                 let first = next_id.load(Relaxed);
                 let fps = if ctl.hidden.load(Relaxed) { HIDDEN_FPS } else { ctl.fps.load(Relaxed) };
                 let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, want);
-                let e = Encoder::new(
-                    native.0,
-                    native.1,
-                    want.0,
-                    want.1,
-                    fps,
-                    kbps,
-                    hevc,
-                    next_id.clone(),
-                    out.clone(),
-                    ctl.enc_stats.clone(),
-                )?;
+                let e = if let Some(p) = portal {
+                    Encoder::new_wayland_direct(
+                        p.clone(),
+                        want.0,
+                        want.1,
+                        fps,
+                        kbps,
+                        hevc,
+                        next_id.clone(),
+                        out.clone(),
+                        ctl.enc_stats.clone(),
+                    )?
+                } else {
+                    Encoder::new(
+                        native.0,
+                        native.1,
+                        want.0,
+                        want.1,
+                        fps,
+                        kbps,
+                        hevc,
+                        next_id.clone(),
+                        out.clone(),
+                        ctl.enc_stats.clone(),
+                    )?
+                };
                 let mut w = Writer::with_capacity(8);
                 w.u16(want.0 as u16).u16(want.1 as u16).u32(first);
                 ctl.send(T_STREAM_SIZE, &w.0);
@@ -576,20 +622,24 @@ fn video_loop(
             enc.request_keyframe();
         }
 
-        let now = Instant::now();
-        if !force_kf && now < next_due {
-            let wait = (next_due - now).min(Duration::from_millis(8));
-            std::thread::sleep(wait);
-            continue;
-        }
-
-        let interval = Duration::from_secs_f64(1.0 / fps as f64);
-        if let Some(frame) = cap.acquire(8, force_kf || !cap.has_image())? {
-            if frame.width == native.0 && frame.height == native.1 {
-                ctl.cap_frames.fetch_add(1, Relaxed);
-                enc.submit(&frame.data, frame.capture_us)?;
-                next_due = Instant::now() + interval;
+        if let Some(cap) = cap.as_mut() {
+            let now = Instant::now();
+            if !force_kf && now < next_due {
+                let wait = (next_due - now).min(Duration::from_millis(8));
+                std::thread::sleep(wait);
+                continue;
             }
+            let interval = Duration::from_secs_f64(1.0 / fps as f64);
+            if let Some(frame) = cap.acquire(8, force_kf || !cap.has_image())? {
+                if frame.width == native.0 && frame.height == native.1 {
+                    ctl.cap_frames.fetch_add(1, Relaxed);
+                    enc.submit(&frame.data, frame.capture_us)?;
+                    next_due = Instant::now() + interval;
+                }
+            }
+        } else {
+            // Direct zero-copy Wayland PipeWire pipeline pushes frames internally.
+            std::thread::sleep(Duration::from_millis(16));
         }
 
         if last_log.elapsed() >= Duration::from_secs(5) {
@@ -609,11 +659,12 @@ fn video_loop(
                 u.retx_deduped.load(Relaxed),
             ];
             let d: Vec<u64> = cur_stats.iter().zip(prev.iter()).map(|(a, b)| a.wrapping_sub(*b)).collect();
+            let cap_fps = if cap.is_some() { d[0] as f64 / dt } else { d[1] as f64 / dt };
             log(format!(
                 "{}x{} capture {:.0} fps | encode {:.0} fps avg {:.1} ms (key {}) | capture→send {:.1} ms | send {:.1} Mbit/s, retx {} (dup {}), target {} Mbit/s",
                 cur.0,
                 cur.1,
-                d[0] as f64 / dt,
+                cap_fps,
                 d[1] as f64 / dt,
                 d[2] as f64 / d[1].max(1) as f64 / 1000.0,
                 d[3],

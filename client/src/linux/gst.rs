@@ -110,6 +110,8 @@ pub struct GstApi {
 
     pub gst_video_event_new_downstream_force_key_unit:
         unsafe extern "C" fn(u64, u64, u64, c_int, c_uint) -> *mut c_void,
+    pub gst_video_event_new_upstream_force_key_unit:
+        unsafe extern "C" fn(u64, c_int, c_uint) -> *mut c_void,
 
     pub g_object_set: unsafe extern "C" fn(*mut c_void, *const c_char, ...),
     pub g_error_free: unsafe extern "C" fn(*mut GError),
@@ -175,6 +177,11 @@ fn load_api() -> Result<GstApi, String> {
             gst_video_event_new_downstream_force_key_unit: sym(
                 &video,
                 b"gst_video_event_new_downstream_force_key_unit\0",
+            )
+            .map_err(|e| e.to_string())?,
+            gst_video_event_new_upstream_force_key_unit: sym(
+                &video,
+                b"gst_video_event_new_upstream_force_key_unit\0",
             )
             .map_err(|e| e.to_string())?,
             g_object_set: sym(&gobj, b"g_object_set\0").map_err(|e| e.to_string())?,
@@ -343,6 +350,15 @@ impl GstApi {
             );
             if !ev.is_null() {
                 (self.gst_element_send_event)(element, ev);
+            }
+        }
+    }
+
+    pub fn force_keyframe_upstream(&self, sink_or_enc: *mut c_void) {
+        unsafe {
+            let ev = (self.gst_video_event_new_upstream_force_key_unit)(GST_CLOCK_TIME_NONE, 1, 0);
+            if !ev.is_null() {
+                (self.gst_element_send_event)(sink_or_enc, ev);
             }
         }
     }
