@@ -335,3 +335,7 @@ cargo test --workspace
 
 MIT，见 [LICENSE](LICENSE)。`third_party/gpui-pre-windows` 来自 [Zed](https://github.com/zed-industries/zed) 的 GPUI，
 是 Apache-2.0，许可证在它的目录里。
+
+## 社区
+
+感谢 [LINUX DO](https://linux.do/) 社区。
